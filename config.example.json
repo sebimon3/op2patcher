@@ -1,11 +1,13 @@
 {
   "gameExe": "",
   "workingDir": "",
+  "overlayBinding": [],
   "enabled": [],
   "crosshair": {
     "enabled": false,
     "customizeArmed": false,
     "liveEditing": false,
+    "spreadSpeed": 0,
     "useExportedTexture": false,
     "unarmedScale": 1,
     "armedEnabled": true,

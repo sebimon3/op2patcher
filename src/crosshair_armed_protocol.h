@@ -9,7 +9,7 @@ namespace crosshairarmed {
 
 inline constexpr uint32_t version = 3;
 inline constexpr uint32_t initialized = 0x41524f4b;
-inline constexpr wchar_t payloadName[] = L"op2_armed_reticle.dll";
+inline constexpr wchar_t payloadName[] = L"op2launcher.dll";
 inline constexpr char initExport[] = "InitializeArmedReticle";
 
 using RelaySlots = std::array<uint64_t, 2>; // lines, textured

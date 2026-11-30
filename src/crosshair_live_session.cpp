@@ -39,6 +39,11 @@ void LiveSession::publish(const Settings& settings) noexcept {
     if (!local_) return;
     local_->set_armed(encode_armed(settings.customizeArmed, appearance_for(settings, Target::Armed)));
     local_->set_scale(settings.unarmedScaleExponent);
+    local_->set_spread_speed(settings.spreadSpeed);
+}
+
+void LiveSession::publish_spread(float speed) noexcept {
+    if (local_) local_->set_spread_speed(speed);
 }
 
 void LiveSession::reset() noexcept {

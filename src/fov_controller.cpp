@@ -110,7 +110,7 @@ bool find_module(DWORD pid, Module& result) {
 namespace fov {
 Controller::~Controller() { detach(); }
 
-void Controller::attach(HANDLE process, DWORD pid) {
+void Controller::attach(HANDLE process, DWORD pid, float startupTarget) {
     detach();
     if (!process || process == INVALID_HANDLE_VALUE || !pid) {
         status_ = "Invalid game process handle.";
@@ -118,6 +118,7 @@ void Controller::attach(HANDLE process, DWORD pid) {
     }
     process_ = process;
     pid_ = pid;
+    startupTarget_ = startupTarget;
     deadline_ = GetTickCount64() + 45000;
     nextCheck_ = 0;
     status_ = "Waiting for xrGame.dll; no FOV change has been made.";
@@ -186,8 +187,17 @@ bool Controller::discover() {
     }
     value_ = initial_ = current;
     hasValue_ = ready_ = true;
-    status_ = "Verified; no change made. Apply a value or use the hotkeys.";
-    return true;
+    if (!std::isfinite(startupTarget_) || startupTarget_ < kMin || startupTarget_ > kMax) {
+        status_ = "Verified; startup target was invalid. No change made.";
+        return true;
+    }
+    const float target = (std::min)(startupTarget_, kTargetMax);
+    if (target == current) {
+        status_ = "Verified; FOV is already at the saved target.";
+    } else if (apply(target)) {
+        status_ = "Saved FOV target applied at launch.";
+    }
+    return ready_;
 }
 
 bool Controller::validate_module(bool first) {
@@ -289,7 +299,7 @@ bool Controller::restore() {
     return apply(initial_);
 }
 
-void Controller::tick(const Settings& settings) {
+void Controller::tick(const Settings& settings, bool suppressHotkeys) {
     if (!process_) return;
     DWORD state = WaitForSingleObject(process_, 0);
     if (state != WAIT_TIMEOUT) {
@@ -311,7 +321,7 @@ void Controller::tick(const Settings& settings) {
         else { value_ = current; hasValue_ = true; }
     }
     foreground_ = ready_ && game_foreground(pid_);
-    const bool active = foreground_ && settings.hotkeysEnabled;
+    const bool active = foreground_ && settings.hotkeysEnabled && !suppressHotkeys;
     const hotkeys::State keyState = active ? hotkeys::sample() : hotkeys::State{};
     const int action = matcher_.poll(active, settings.bindings, keyState);
     if (action == Decrease || action == Increase) {

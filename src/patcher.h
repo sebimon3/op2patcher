@@ -10,6 +10,7 @@ struct LogLine {
 };
 
 namespace crosshair { struct Appearance; struct LaunchOptions; }
+namespace overlay { struct LaunchOptions; }
 
 namespace patcher {
     bool launch_game(
@@ -26,5 +27,6 @@ namespace patcher {
         std::string* dynamicFovWarning = nullptr,
         int unarmedScaleExponent = 0,
         const crosshair::Appearance* armedProfile = nullptr,
-        const crosshair::LaunchOptions* crosshairOptions = nullptr);
+        const crosshair::LaunchOptions* crosshairOptions = nullptr,
+        const overlay::LaunchOptions* overlayOptions = nullptr);
 }

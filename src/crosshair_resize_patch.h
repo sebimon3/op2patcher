@@ -14,6 +14,8 @@ bool install_options(HANDLE process, HANDLE verifiedFile, uint64_t gameBase, int
 namespace crosshairarmed {
 // Called only at the verified DLL load stop. On failure, do not resume.
 bool install_tint_capture(HANDLE process, HANDLE verifiedFile, uint64_t gameBase, std::string& error);
+bool install_spread(HANDLE process, HANDLE verifiedFile, uint64_t gameBase,
+                    float fixedSpeed, uint64_t liveWord, std::string& error);
 }
 
 #include "crosshair_armed_protocol.h"

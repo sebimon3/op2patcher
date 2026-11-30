@@ -13,10 +13,17 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(imgui third_party/imgui-1.93.0)
 set(crosshair_common
     src/crosshair_geometry.cpp src/crosshair_settings.cpp src/crosshair_texture.cpp src/mini_json.cpp)
+set(ui_common src/style.cpp src/hotkeys.cpp src/crosshair_appearance_ui.cpp)
 
 add_library(op2_armed_reticle SHARED
     src/crosshair_armed_entry.asm src/crosshair_armed_frame.cpp src/crosshair_armed_payload.cpp
-    src/crosshair_fallback_render.cpp ${crosshair_common})
+    src/crosshair_fallback_render.cpp ${crosshair_common}
+    src/overlay_runtime.cpp src/overlay_graphics.cpp src/overlay_panel.cpp ${ui_common}
+    ${imgui}/imgui.cpp ${imgui}/imgui_draw.cpp ${imgui}/imgui_tables.cpp ${imgui}/imgui_widgets.cpp
+    ${imgui}/backends/imgui_impl_dx9.cpp)
+set_target_properties(op2_armed_reticle PROPERTIES OUTPUT_NAME op2launcher)
+target_include_directories(op2_armed_reticle PRIVATE ${imgui})
+target_link_libraries(op2_armed_reticle PRIVATE user32 imm32)
 
 add_custom_target(pin_reticle
     COMMAND ${CMAKE_COMMAND} "-DPAYLOAD=$<TARGET_FILE:op2_armed_reticle>"
@@ -28,9 +35,9 @@ add_dependencies(pin_reticle op2_armed_reticle)
 add_executable(op2_launcher WIN32
     src/main.cpp src/game_paths.cpp src/patcher.cpp src/wide_fov_patch.cpp
     src/keyboard_layout_patch.cpp src/startup_debugger.cpp src/fov_controller.cpp src/fov_settings.cpp
-    src/autowalk.cpp src/autowalk_state.cpp src/hotkeys.cpp src/style.cpp
+    src/autowalk.cpp src/autowalk_state.cpp ${ui_common}
     src/crosshair_config.cpp src/crosshair_resize_patch.cpp src/crosshair_fallback_loader.cpp
-    src/crosshair_live_session.cpp src/renderer_image.cpp ${crosshair_common}
+    src/crosshair_live_session.cpp src/overlay_session.cpp src/renderer_image.cpp ${crosshair_common}
     ${imgui}/imgui.cpp ${imgui}/imgui_draw.cpp ${imgui}/imgui_tables.cpp ${imgui}/imgui_widgets.cpp
     ${imgui}/backends/imgui_impl_win32.cpp ${imgui}/backends/imgui_impl_dx9.cpp)
 add_dependencies(op2_launcher pin_reticle)

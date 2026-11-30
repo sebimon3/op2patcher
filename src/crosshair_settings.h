@@ -9,6 +9,14 @@ namespace crosshair {
 enum class Shape { Cross, Dot, CrossDot };
 enum class Target { Armed, Unarmed };
 
+inline constexpr float minSpreadSpeed = 0.02f;
+inline constexpr float defaultSpreadSpeed = 0.08f;
+inline constexpr float fastSpreadSpeed = 256.0f;
+
+inline bool valid_spread_speed(double value) noexcept {
+    return value == 0.0 || (value >= minSpreadSpeed && value <= fastSpreadSpeed);
+}
+
 struct Color {
     float r = 1.0f;
     float g = 1.0f;
@@ -43,6 +51,7 @@ struct Settings {
     Appearance shared{};
     Appearance armed{};
     Appearance unarmed{};
+    float spreadSpeed = 0.0f; // Zero delegates to the game's configured speed.
 };
 
 const char* shape_name(Shape shape);

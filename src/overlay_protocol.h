@@ -1,0 +1,25 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+
+namespace overlay {
+
+inline constexpr char initExport[] = "InitializeOverlayPrototype";
+inline constexpr uint32_t version = 4;
+inline constexpr uint32_t initialized = 0x4f50324f; // OP2O
+
+enum Slot { EndScene, Reset, ResetRetry, Keyboard, KeyboardRetry, Mouse, MouseRetry, SlotCount };
+using Slots = std::array<uint64_t, SlotCount>;
+
+struct InitRequest {
+    uint32_t size = sizeof(InitRequest);
+    uint32_t protocolVersion = version;
+    uint64_t engine = 0;
+    uint64_t status = 0;
+    uint64_t requests = 0;
+    Slots slots{};
+};
+static_assert(sizeof(InitRequest) == 88);
+
+} // namespace overlay

@@ -7,6 +7,7 @@ struct JsonValue;
 namespace fov {
 constexpr float kMin = 10.0f;
 constexpr float kMax = 180.0f;
+constexpr float kTargetMax = 179.9f; // 180° is singular; never apply it automatically.
 constexpr float kDefault = 67.5f;
 enum Action { Decrease, Increase, Restore, Preset1, Preset2, Preset3 };
 

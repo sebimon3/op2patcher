@@ -25,6 +25,7 @@ public:
 
     bool map(HANDLE child, const Settings& initial, uint64_t& remote, std::string& error);
     void publish(const Settings& settings) noexcept;
+    void publish_spread(float speed) noexcept;
     void reset() noexcept;
     bool active() const noexcept { return local_ != nullptr; }
 
@@ -36,6 +37,7 @@ struct LaunchOptions {
     LiveSession* live = nullptr;
     const Settings* initial = nullptr;
     const TexturePixels* texture = nullptr;
+    float spreadSpeed = 0.0f;
 };
 
 } // namespace crosshair

@@ -8,7 +8,6 @@ namespace crosshairfallback {
 namespace {
 
 constexpr const auto& kPayloadName = crosshairarmed::payloadName;
-constexpr const auto& kInitExport = crosshairarmed::initExport;
 constexpr const char* kRendererLabel = "Armed reticle: ";
 
 void set_error(std::string& error, const char* text) {
@@ -114,7 +113,7 @@ bool call_in_child(HANDLE child, uintptr_t entry, const void* input, size_t leng
 
 } // namespace
 
-bool Payload::verify(std::string& error) {
+bool Payload::verify(std::string& error, const char* exportName) {
     const auto path = rendererimage::join_path(rendererimage::directory_of(rendererimage::module_path()), kPayloadName);
     std::array<unsigned char,32> expected{};
     rendererimage::PeInfo image;
@@ -127,7 +126,7 @@ bool Payload::verify(std::string& error) {
     }
     // Map locally without executing any initializer to resolve the pinned export.
     const auto module = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
-    const auto entry = reinterpret_cast<uintptr_t>(module ? GetProcAddress(module, kInitExport) : nullptr);
+    const auto entry = reinterpret_cast<uintptr_t>(module ? GetProcAddress(module, exportName) : nullptr);
     const auto base = reinterpret_cast<uintptr_t>(module);
     if (module) FreeLibrary(module);
     if (!module || !rendererimage::is_checked_range(base, image.size_of_image, entry, 1)) {
@@ -139,7 +138,7 @@ bool Payload::verify(std::string& error) {
 }
 
 bool Payload::start_verified(HANDLE child, const void* request, size_t requestSize, DWORD expectedResult,
-                             const uint64_t* slots, size_t slotCount, std::string& error) const {
+                             const uint64_t* slots, size_t slotCount, std::string& error, bool sharedHooks) const {
     if (!file_ || !initRva_ ||
         std::find(slots, slots + slotCount, uint64_t{0}) != slots + slotCount) {
         set_error(error, "the install did not return a verified renderer relay.");
@@ -184,7 +183,7 @@ bool Payload::start_verified(HANDLE child, const void* request, size_t requestSi
         uintptr_t hook = 0;
         SIZE_T read = 0;
         if (!ReadProcessMemory(child, reinterpret_cast<const void*>(slots[i]), &hook, sizeof(hook), &read) ||
-            read != sizeof(hook) || hook == previousHook ||
+            read != sizeof(hook) || (!sharedHooks && hook == previousHook) ||
             !rendererimage::is_checked_range(base, loaded.size_of_image, hook, 1) || !executable_in(child, base, hook)) {
             set_error(error, "renderer relay readback did not match the mapped DLL.");
             return false;
@@ -192,6 +191,11 @@ bool Payload::start_verified(HANDLE child, const void* request, size_t requestSi
         previousHook = hook;
     }
     return true;
+}
+
+bool Payload::start_overlay(HANDLE child, const overlay::InitRequest& request, std::string& error) const {
+    return start_verified(child, &request, sizeof(request), overlay::initialized,
+                          request.slots.data(), request.slots.size(), error, true);
 }
 
 bool Payload::start(HANDLE child, const crosshairarmed::InitRequest& request, std::string& error,

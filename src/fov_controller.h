@@ -15,13 +15,13 @@ public:
     Controller(const Controller&) = delete;
     Controller& operator=(const Controller&) = delete;
 
-    // Takes ownership of the launcher's child handle; a null handle is invalid.
-    void attach(HANDLE process, DWORD pid);
+    // Takes ownership of the child handle and snapshots the target for this launch.
+    void attach(HANDLE process, DWORD pid, float startupTarget = kDefault);
     void detach();
 
     // Call once per UI loop even when minimized. Hotkeys are edge-triggered
     // and require a foreground, visible, non-minimized game window.
-    void tick(const Settings& settings);
+    void tick(const Settings& settings, bool suppressHotkeys = false);
 
     bool apply(float degrees);
     bool adjust(float delta);
@@ -57,6 +57,7 @@ private:
     bool hasValue_ = false;
     float value_ = 0;
     float initial_ = 0;
+    float startupTarget_ = kDefault;
     std::string status_ = "Not attached. Enable Dynamic FOV, then launch the game.";
 };
 }

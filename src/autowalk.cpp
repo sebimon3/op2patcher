@@ -430,7 +430,7 @@ bool Controller::start_worker(const Settings& settings) {
     status_ = "Waiting for the Autowalk watchdog.";
     return true;
 }
-void Controller::tick(const Settings& settings) {
+void Controller::tick(const Settings& settings, bool suspended) {
     if (!process_) return;
     if (WaitForSingleObject(process_, 0) != WAIT_TIMEOUT) { detach(); status_ = "Game exited; Autowalk stopped."; return; }
     if (!settings.enabled || settings.toggle.keys.empty()) {
@@ -439,11 +439,17 @@ void Controller::tick(const Settings& settings) {
         failed_ = false;
         return;
     }
-    if (!worker_ && !failed_ && !start_worker(settings)) return;
+    if (!worker_ && !suspended && !failed_ && !start_worker(settings)) return;
     if (!worker_) return;
     auto* shared = static_cast<Shared*>(shared_);
     InterlockedExchange64(&shared->heartbeat, static_cast<LONG64>(GetTickCount64()));
-    if (settings.enabled != sent_.enabled || !hotkeys::equal(settings.toggle, sent_.toggle)) { write_config(shared, settings); sent_ = settings; }
+    const bool enabled = !suspended;
+    if (enabled != sent_.enabled || !hotkeys::equal(settings.toggle, sent_.toggle)) {
+        auto current = settings;
+        current.enabled = enabled;
+        write_config(shared, current);
+        sent_ = std::move(current);
+    }
     Report report{};
     if (snapshot(&shared->reportSequence, &shared->report, report)) {
         ready_ = report.ready; walking_ = report.walking;

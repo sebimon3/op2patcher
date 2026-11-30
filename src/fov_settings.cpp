@@ -37,7 +37,8 @@ void load_settings(const JsonValue* object, Settings& settings) {
     if (const JsonValue* v = object->find("enabled"))
         settings.enabledForNextLaunch = v->type == JsonValue::Bool && v->boolean;
     double n = 0;
-    if (number(object, "desired", n) && n >= kMin && n <= kMax) settings.desired = (float)n;
+    if (number(object, "desired", n) && n >= kMin && n <= kMax)
+        settings.desired = n > kTargetMax ? kTargetMax : static_cast<float>(n);
     if (number(object, "step", n) && n > 0 && n <= 10) settings.step = (float)n;
     if (const JsonValue* values = object->find("presets")) {
         if (values->type == JsonValue::Array) {

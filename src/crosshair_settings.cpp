@@ -179,6 +179,7 @@ std::string serialize_valid_settings(const Settings& settings) {
     out << "  \"enabled\": " << (settings.enabled ? "true" : "false") << ",\n";
     out << "  \"customizeArmed\": " << (settings.customizeArmed ? "true" : "false") << ",\n";
     out << "  \"liveEditing\": " << (settings.liveEditing ? "true" : "false") << ",\n";
+    out << "  \"spreadSpeed\": " << settings.spreadSpeed << ",\n";
     out << "  \"useExportedTexture\": " << (settings.useExportedTexture ? "true" : "false") << ",\n";
     out << "  \"unarmedScale\": " << std::ldexp(1.0, settings.unarmedScaleExponent) << ",\n";
     out << "  \"armedEnabled\": " << (settings.armedEnabled ? "true" : "false") << ",\n";
@@ -263,6 +264,8 @@ bool valid_appearance(const Appearance& appearance, std::string& error) {
 }
 
 bool valid_settings(const Settings& settings, std::string& error) {
+    if (!valid_spread_speed(settings.spreadSpeed))
+        return fail(error, "spread response speed is out of range");
     if (settings.unarmedScaleExponent < -1 || settings.unarmedScaleExponent > 2)
         return fail(error, "unarmed scale is not a supported value");
     return valid_appearance(settings.shared, error) &&
@@ -284,6 +287,11 @@ bool load_settings(const JsonValue* object, Settings& settings, std::string& war
     }
 
     Settings parsed;
+    if (const auto* speed = object->find("spreadSpeed")) {
+        if (speed->type != JsonValue::Number || !valid_spread_speed(speed->number))
+            return fail(warning, "spread response speed must be 0 (game setting) or 0.02..256");
+        parsed.spreadSpeed = speed->number == 0.0 ? 0.0f : static_cast<float>(speed->number);
+    }
     if (!read_bool(*object, "enabled", parsed.enabled, warning) ||
         !read_bool(*object, "customizeArmed", parsed.customizeArmed, warning) ||
         !read_bool(*object, "liveEditing", parsed.liveEditing, warning) ||

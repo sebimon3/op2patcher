@@ -38,6 +38,7 @@ struct LiveState {
     std::atomic<uint32_t> scaleAddend{0}; // exact IEEE-754 exponent-bit delta, read by native leaf
     std::atomic<uint32_t> sequence{0};
     std::array<std::atomic<uint32_t>, std::tuple_size_v<ArmedWords>> armed{};
+    std::atomic<uint32_t> spreadSpeedBits{0};
 
     // Single writer: the launcher UI thread. Readers never wait on it.
     void set_armed(const ArmedWords& words) noexcept {
@@ -56,6 +57,12 @@ struct LiveState {
     void set_scale(int exponent) noexcept {
         if (exponent >= -1 && exponent <= 2)
             scaleAddend.store(static_cast<uint32_t>(exponent) << 23);
+    }
+
+    void set_spread_speed(float speed) noexcept {
+        uint32_t bits = 0;
+        if (speed > 0.0f && valid_spread_speed(speed)) std::memcpy(&bits, &speed, sizeof(bits));
+        spreadSpeedBits.store(bits);
     }
 };
 static_assert(sizeof(std::atomic<uint32_t>) == 4 && std::atomic<uint32_t>::is_always_lock_free);

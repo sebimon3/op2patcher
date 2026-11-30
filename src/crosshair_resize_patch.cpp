@@ -4,6 +4,9 @@
 #include "crosshair_fallback_protocol.h"
 #include "crosshair_fallback_relay.h"
 #include "crosshair_resize_code.h"
+#include "crosshair_spread_code.h"
+#include "crosshair_settings.h"
+#include "overlay_install.h"
 
 #include <array>
 
@@ -94,7 +97,7 @@ bool install_code(HANDLE process, uint64_t gameBase, uint32_t siteRva,
         return false;
     }
     const auto address = reinterpret_cast<uint64_t>(allocation);
-    const unsigned callOffset = slotOffset ? 1 : 0;
+    const unsigned callOffset = slotOffset ? Size - 5 : 0;
     const auto displacement = static_cast<int64_t>(address) - static_cast<int64_t>(site + callOffset + 5);
     DWORD previous = 0;
     MEMORY_BASIC_INFORMATION codePage{};
@@ -138,7 +141,74 @@ bool install_code(HANDLE process, uint64_t gameBase, uint32_t siteRva,
 }
 } // namespace
 
+namespace overlay {
+bool install(HANDLE child, HANDLE verifiedEngine, uint64_t engine, Slots& slots, std::string& error) {
+    struct Span { uint32_t rva, fileOffset, length; };
+    constexpr Span spans[] = {{0xae56c, 0xad96c, 0x36}, {0xb4412, 0xb3812, 0x70},
+                              {0x6ff10, 0x6f310, 0x71}, {0x70857, 0x6fc57, 0x74}};
+    for (const auto& span : spans) {
+        if (!verify_renderer(child, verifiedEngine, engine, span.rva, span.fileOffset, span.length)) {
+            error = "Overlay: native frame, reset, or input code differs from the verified engine.";
+            return false;
+        }
+    }
+
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const size_t page = system.dwPageSize;
+    constexpr std::array<uint8_t, 6> end{0xff, 0x90, 0x50, 0x01, 0, 0};
+    constexpr std::array<uint8_t, 6> reset{0xff, 0x90, 0x80, 0, 0, 0};
+    constexpr std::array<uint8_t, 7> keyboard{0x41, 0x8d, 0x56, 0x18, 0xff, 0x50, 0x50};
+    constexpr std::array<uint8_t, 8> mouse{0x41, 0x8d, 0x54, 0x24, 0x18, 0xff, 0x50, 0x50};
+    constexpr std::array<uint8_t, 11> retry{0xba, 0x18, 0, 0, 0, 0x48, 0x8b, 0x01, 0xff, 0x50, 0x50};
+
+    const auto publish = [&](Slot slot, uint32_t site, const auto& expected, uint32_t method, bool input) {
+        // The input sites also replaced the constant object size and one
+        // retry-path vtable load; set both before either tail-jump.
+        constexpr std::array<uint8_t, 8> inputPrefix{0xba, 0x18, 0, 0, 0, 0x48, 0x8b, 0x01};
+        const auto dispatch = crosshairfallback::relay_code(static_cast<unsigned>(page) -
+            (input ? static_cast<unsigned>(inputPrefix.size()) : 0u), method);
+        std::vector<uint8_t> code;
+        if (input) code.insert(code.end(), inputPrefix.begin(), inputPrefix.end());
+        code.insert(code.end(), dispatch.begin(), dispatch.end());
+        if (install_code(child, engine, site, expected, code.data(), code.size(), page, slots[slot], error))
+            return true;
+        error = "Overlay: relay publication failed (" + error + ")";
+        return false;
+    };
+
+    slots.fill(0);
+    return publish(EndScene, 0xae576, end, 0x150, false) &&
+        publish(Reset, 0xb4423, reset, 0x80, false) &&
+        publish(ResetRetry, 0xb4478, reset, 0x80, false) &&
+        publish(Keyboard, 0x7087c, keyboard, 0x50, true) &&
+        publish(KeyboardRetry, 0x708b8, retry, 0x50, true) &&
+        publish(Mouse, 0x6ff30, mouse, 0x50, true) &&
+        publish(MouseRetry, 0x6ff6e, retry, 0x50, true);
+}
+} // namespace overlay
+
 namespace crosshairarmed {
+bool install_spread(HANDLE process, HANDLE verifiedFile, uint64_t gameBase,
+                    float fixedSpeed, uint64_t liveWord, std::string& error) {
+    if (!crosshair::valid_spread_speed(fixedSpeed)) {
+        error = "Armed reticle: invalid spread response speed.";
+        return false;
+    }
+    if (!liveWord && fixedSpeed == 0.0f) return true;
+    // Verify the smoothing block separately: the preceding tint writes may
+    // already be adapted in this same verified, suspended child.
+    constexpr uint32_t smoothingRva = 0xb68f28;
+    if (!verify_renderer(process, verifiedFile, gameBase, smoothingRva, smoothingRva - 0xc00,
+                         parentEnd - smoothingRva)) {
+        error = "Armed reticle: spread smoothing differs from the verified game.";
+        return false;
+    }
+    const auto code = make_spread_leaf(fixedSpeed, liveWord);
+    uint64_t unusedSlot = 0;
+    return install_code(process, gameBase, spreadSite, spreadPreimage, code.data(), code.size(), 0, unusedSlot, error);
+}
+
 bool install_tint_capture(HANDLE process, HANDLE verifiedFile, uint64_t gameBase, std::string& error) {
     if (!verify_renderer(process, verifiedFile, gameBase, parentRva, parentFileOffset, parentEnd - parentRva)) {
         error = "Armed reticle: loaded HUD parent does not match the verified stock DLL.";

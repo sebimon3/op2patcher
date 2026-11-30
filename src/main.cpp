@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -11,6 +12,7 @@
 #include <d3d9.h>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "backends/imgui_impl_win32.h"
 #include "backends/imgui_impl_dx9.h"
 
@@ -23,6 +25,8 @@
 #include "crosshair_config.h"
 #include "crosshair_live_session.h"
 #include "crosshair_geometry.h"
+#include "crosshair_appearance_ui.h"
+#include "overlay_session.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -64,6 +68,15 @@ static crosshair::Settings g_crosshairOpts;
 static int g_unarmedScaleInstalled = 0;
 static bool g_armedInstalled = false;
 static crosshair::LiveSession g_crosshairLive;
+static overlay::Session g_overlay;
+static hotkeys::Binding g_overlayHotkey;
+static std::string g_overlayWarning;
+static DWORD g_overlayPid = 0;
+static uint32_t g_overlayRunningPatches = 0;
+static std::optional<float> g_fovBeforeDrag;
+static std::optional<int32_t> g_reticlePreviewScale;
+static std::optional<float> g_desktopSpreadPreview;
+static bool g_desktopSpreadVisible = false;
 static bool g_unarmedTextureInstalled = false;
 static std::string g_textureExportStatus;
 static std::string g_crosshairWarning;
@@ -74,7 +87,7 @@ static int g_crosshairSampleSpread = 0;
 static bool g_crosshairCenterGuide = false;
 static std::string g_autowalkWarning;
 static hotkeys::Capture g_keyCapture;
-enum class CaptureTarget { None, FovAction, AutowalkToggle };
+enum class CaptureTarget { None, FovAction, AutowalkToggle, OverlayToggle };
 static CaptureTarget g_captureTarget = CaptureTarget::None;
 static int g_captureAction = -1;
 static bool g_openCapture = false;
@@ -99,6 +112,7 @@ static std::string g_editField;
 static bool g_editFocusPending = false;
 
 static const char* fov_action_name(int action);
+static void cancel_overlay_preview();
 
 static std::string app_dir() {
     char path[MAX_PATH]{};
@@ -115,22 +129,29 @@ static std::filesystem::path exported_texture_path() {
     return std::filesystem::path(path).parent_path() / crosshair::exportedTextureName;
 }
 
-static void export_armed_texture() {
+static bool save_armed_texture(bool replace, std::string& result) {
     const auto path = exported_texture_path();
     if (path.empty()) {
-        g_textureExportStatus = "Cannot find the launcher directory.";
-        return;
+        result = "Cannot find the launcher directory.";
+        return false;
     }
-    const bool replace = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
-    if (replace && MessageBoxW(g_hwnd, L"Replace the existing unarmed-reticle.dds beside the launcher?",
-                               L"Export Armed reticle", MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
     crosshair::TexturePixels pixels{};
-    std::string error;
-    if (crosshair::bake_texture(crosshair::appearance_for(g_crosshairOpts, crosshair::Target::Armed), pixels, error) &&
-        crosshair::save_texture(path, pixels, replace, error))
-        g_textureExportStatus = "Saved unarmed-reticle.dds beside the launcher. Select it on the Unarmed page.";
-    else
-        g_textureExportStatus = error;
+    if (!crosshair::bake_texture(crosshair::appearance_for(g_crosshairOpts, crosshair::Target::Armed), pixels, result) ||
+        !crosshair::save_texture(path, pixels, replace, result)) return false;
+    result = "Saved unarmed-reticle.dds beside the launcher. Select it on the Unarmed page.";
+    return true;
+}
+
+static bool exported_texture_exists() {
+    const auto path = exported_texture_path();
+    return !path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+static void export_armed_texture() {
+    const bool replace = exported_texture_exists();
+    if (replace && MessageBoxW(g_hwnd, L"Replace the existing unarmed-reticle.dds beside the launcher?",
+                                L"Export Armed reticle", MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
+    save_armed_texture(replace, g_textureExportStatus);
 }
 
 static std::string join_path(const std::string& dir, const std::string& name) {
@@ -145,9 +166,11 @@ static std::string read_file(const std::string& path) {
     return ss.str();
 }
 
-static void write_file(const std::string& path, const std::string& data) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (f) f << data;
+static uint32_t overlay_patch(const std::string& id) {
+    if (id == "focus_pause") return overlay::FocusPause;
+    if (id == "cursor_clip") return overlay::CursorClip;
+    if (id == "windows_keyboard_layout") return overlay::WindowsLayout;
+    return 0;
 }
 
 static void load_definitions() {
@@ -181,6 +204,33 @@ static bool valid_binding_value(const JsonValue* value) {
         candidate.keys.push_back((int)key.number);
     }
     return hotkeys::normalize(candidate);
+}
+
+static bool overlay_key_conflicts(const hotkeys::Binding& binding) {
+    if (autowalk::conflicts(g_autowalkOpts.toggle, binding)) return true;
+    return std::any_of(g_fovOpts.bindings.begin(), g_fovOpts.bindings.end(),
+                       [&](const auto& other) { return autowalk::conflicts(binding, other); });
+}
+
+static void load_overlay_binding(const JsonValue& root) {
+    g_overlayHotkey = {};
+    g_overlayWarning.clear();
+    if (const auto* binding = root.find("overlayBinding")) {
+        if (!valid_binding_value(binding)) {
+            g_overlayWarning = "Invalid overlay hotkey was cleared.";
+            return;
+        }
+        for (const auto& key : binding->array) g_overlayHotkey.keys.push_back(static_cast<int>(key.number));
+        hotkeys::normalize(g_overlayHotkey);
+    } else if (const auto* legacy = root.find("overlayHotkey");
+               legacy && legacy->type == JsonValue::Number && legacy->number >= VK_F6 &&
+               legacy->number <= VK_F12 && static_cast<int>(legacy->number) == legacy->number) {
+        g_overlayHotkey.keys = {static_cast<int>(legacy->number)};
+    }
+    if (overlay_key_conflicts(g_overlayHotkey)) {
+        g_overlayHotkey = {};
+        g_overlayWarning = "Overlay hotkey conflicted with a FOV or Autowalk shortcut and was cleared.";
+    }
 }
 
 static bool valid_autowalk_config(const JsonValue* value) {
@@ -258,9 +308,10 @@ static void load_config() {
     }
     load_autowalk_config(root.find("autowalk"));
     crosshair::load_settings_from_document(&root, g_crosshairOpts, g_crosshairWarning);
+    load_overlay_binding(root);
 }
 
-static void save_config() {
+static bool save_config() {
     std::string out = "{\n";
     out += "  \"gameExe\": " + json_quote(g_app.exePath) + ",\n";
     out += "  \"workingDir\": " + json_quote(g_app.workingDir) + ",\n";
@@ -275,8 +326,31 @@ static void save_config() {
     out += "],\n";
     out += "  \"crosshair\": " + crosshair::settings_json(g_crosshairOpts) + ",\n";
     out += "  \"autowalk\": " + autowalk::settings_json(g_autowalkOpts) + ",\n";
-    out += "  \"fov\": " + fov::settings_json(g_fovOpts) + "\n}\n";
-    write_file(join_path(app_dir(), "config.json"), out);
+    out += "  \"fov\": " + fov::settings_json(g_fovOpts) + ",\n";
+    out += "  \"overlayBinding\": [";
+    for (size_t i = 0; i < g_overlayHotkey.keys.size(); ++i) {
+        if (i) out += ", ";
+        out += std::to_string(g_overlayHotkey.keys[i]);
+    }
+    out += "]\n}\n";
+
+    // Both front ends commit through this function on the launcher thread.
+    // Replace the previous config only after the new one has been fully written.
+    char temporary[MAX_PATH]{};
+    const auto directory = app_dir();
+    if (!GetTempFileNameA(directory.c_str(), "op2", 0, temporary)) return false;
+    const HANDLE file = CreateFileA(temporary, GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD written = 0;
+    const bool saved = file != INVALID_HANDLE_VALUE &&
+        WriteFile(file, out.data(), static_cast<DWORD>(out.size()), &written, nullptr) &&
+        written == out.size() && FlushFileBuffers(file);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    const auto path = join_path(directory, "config.json");
+    if (saved && MoveFileExA(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    DeleteFileA(temporary);
+    return false;
 }
 
 static POINT center_on_primary(int w, int h) {
@@ -347,6 +421,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             return 0;
         case WM_DESTROY:
+            if (g_desktopSpreadPreview) g_crosshairLive.publish_spread(g_crosshairOpts.spreadSpeed);
+            cancel_overlay_preview();
+            g_overlay.reset();
             g_crosshairLive.reset();
             // Detach runtime controllers before the window/render teardown. Both
             // controllers close only their handles; neither terminates the game.
@@ -519,7 +596,9 @@ static void render_capture_popup() {
     if (!ImGui::BeginPopupModal("Record shortcut", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
     const bool capturingFov = g_captureTarget == CaptureTarget::FovAction &&
         g_captureAction >= 0 && g_captureAction < hotkeys::kActionCount;
-    ImGui::Text("Binding: %s", capturingFov ? fov_action_name(g_captureAction) : "Autowalk toggle");
+    const bool capturingOverlay = g_captureTarget == CaptureTarget::OverlayToggle;
+    ImGui::Text("Binding: %s", capturingFov ? fov_action_name(g_captureAction) :
+                capturingOverlay ? "In-game overlay" : "Autowalk toggle");
     ImGui::TextUnformatted("Press one key, or hold a combination, then release all keys.");
     ImGui::TextUnformatted("Up to 8 keyboard keys; click Cancel to keep the old binding.");
     const auto& candidate = g_keyCapture.candidate();
@@ -537,26 +616,40 @@ static void render_capture_popup() {
                 : autowalk::conflicts(captured, g_fovOpts.bindings[(size_t)i]);
             if (matches && !g_fovOpts.bindings[(size_t)i].keys.empty()) { conflict = i; break; }
         }
-        if (capturingFov && conflict < 0 && !g_autowalkOpts.toggle.keys.empty() &&
+        if ((capturingFov || capturingOverlay) && conflict < 0 &&
             autowalk::conflicts(captured, g_autowalkOpts.toggle)) conflictsWithAutowalk = true;
-        if (conflict >= 0) {
+        if (!capturingOverlay && autowalk::conflicts(captured, g_overlayHotkey)) {
+            g_captureMessage = "Conflicts with the in-game overlay hotkey; choose another.";
+        } else if (conflict >= 0) {
             g_captureMessage = capturingFov
                 ? std::string("Already assigned to ") + fov_action_name(conflict) + "; choose another."
                 : std::string("Conflicts with ") + fov_action_name(conflict) + "; choose another.";
         } else if (conflictsWithAutowalk) {
             g_captureMessage = "Conflicts with the Autowalk toggle; choose another.";
         } else {
-            if (capturingFov) {
+            bool saved = true;
+            if (capturingOverlay) {
+                const auto prior = g_overlayHotkey;
+                g_overlayHotkey = captured;
+                saved = save_config();
+                if (saved) g_overlayWarning.clear();
+                else {
+                    g_overlayHotkey = prior;
+                    g_captureMessage = "Could not save config.json. The previous binding is unchanged.";
+                }
+            } else if (capturingFov) {
                 g_fovOpts.bindings[(size_t)g_captureAction] = captured;
             } else {
                 g_autowalkOpts.toggle = captured;
                 g_autowalkWarning.clear();
             }
-            save_config();
-            g_captureTarget = CaptureTarget::None;
-            g_captureAction = -1;
-            ImGui::GetIO().ClearInputKeys();
-            ImGui::CloseCurrentPopup();
+            if (!capturingOverlay) save_config();
+            if (saved) {
+                g_captureTarget = CaptureTarget::None;
+                g_captureAction = -1;
+                ImGui::GetIO().ClearInputKeys();
+                ImGui::CloseCurrentPopup();
+            }
         }
     }
     if (ImGui::Button("Cancel")) {
@@ -582,7 +675,7 @@ static void render_fov_tab() {
     if (ImGui::Checkbox("Enable Dynamic FOV", &g_fovOpts.enabledForNextLaunch)) save_config();
     ImGui::SameLine();
     style::help_marker("Applies to the next game launch only. Changing this does not affect a running game's controller or rendering hook.");
-    ImGui::TextUnformatted("Applies to the next launch only; running games are unchanged.");
+    ImGui::TextUnformatted("When enabled, the saved target is applied on the next launch.");
     if (!g_app.fovWarning.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, .65f, .3f, 1));
         ImGui::TextWrapped("Dynamic FOV: %s", g_app.fovWarning.c_str());
@@ -607,27 +700,24 @@ static void render_fov_tab() {
 
     // Edit separate buffers: partial typed values must not be clamped or used
     // by live preset hotkeys before the user commits/leaves the field.
-    static bool editInitialized = false;
     static float edits[5]{};
-    if (!editInitialized) {
-        edits[0] = g_fovOpts.desired; edits[1] = g_fovOpts.step;
-        for (int i = 0; i < 3; ++i) edits[2 + i] = g_fovOpts.presets[(size_t)i];
-        editInitialized = true;
-    }
+    static float lastDestination[5]{};
     auto edit_float = [&](const char* id, int index, float& destination, float low, float high, float fallback, const char* format) {
+        if (lastDestination[index] != destination && ImGui::GetActiveID() != ImGui::GetID(id))
+            edits[index] = lastDestination[index] = destination;
         ImGui::SetNextItemWidth(82);
         bool enter = ImGui::InputFloat(id, &edits[index], 0, 0, format, ImGuiInputTextFlags_EnterReturnsTrue);
         if (enter || ImGui::IsItemDeactivatedAfterEdit()) {
             if (!std::isfinite(edits[index])) edits[index] = fallback;
             edits[index] = (std::max)(low, (std::min)(high, edits[index]));
-            destination = edits[index];
+            destination = lastDestination[index] = edits[index];
             save_config();
         }
     };
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6, 3));
     const bool narrow = ImGui::GetContentRegionAvail().x < 590.0f;
     ImGui::TextUnformatted("Target"); ImGui::SameLine();
-    edit_float("##target", 0, g_fovOpts.desired, fov::kMin, fov::kMax, fov::kDefault, "%.1f");
+    edit_float("##target", 0, g_fovOpts.desired, fov::kMin, fov::kTargetMax, fov::kDefault, "%.1f");
     ImGui::SameLine(); ImGui::TextUnformatted("Step"); ImGui::SameLine();
     edit_float("##step", 1, g_fovOpts.step, 0.01f, 10.0f, 2.5f, "%.2f");
     if (!narrow) ImGui::SameLine();
@@ -699,6 +789,38 @@ static void render_autowalk_tab() {
     const std::string& backward = g_autowalk.backward_key();
     ImGui::Text("Forward: %s", forward.empty() ? "unavailable" : forward.c_str());
     ImGui::Text("Backward: %s", backward.empty() ? "unavailable" : backward.c_str());
+    ImGui::Separator();
+    ImGui::TextUnformatted("In-game overlay");
+    ImGui::TextUnformatted("Overlay hotkey");
+    ImGui::SameLine(120);
+    ImGui::PushID("overlay_toggle_binding");
+    ImGui::BeginDisabled(g_autowalk.attached());
+    const auto label = hotkeys::describe(g_overlayHotkey);
+    if (ImGui::Button((label + "##binding").c_str(), ImVec2(170, 0))) {
+        g_captureTarget = CaptureTarget::OverlayToggle;
+        g_captureAction = -1;
+        g_keyCapture.reset();
+        g_captureMessage.clear();
+        g_openCapture = true;
+        ImGui::GetIO().ClearInputKeys();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click to record: %s", label.c_str());
+    ImGui::SameLine();
+    if (ImGui::Button("Clear")) {
+        const auto prior = g_overlayHotkey;
+        g_overlayHotkey = {};
+        if (save_config()) g_overlayWarning.clear();
+        else {
+            g_overlayHotkey = prior;
+            g_overlayWarning = "Could not save config.json. The previous binding is unchanged.";
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
+    if (!g_overlayWarning.empty())
+        ImGui::TextColored(ImVec4(1, .65f, .3f, 1), "%s", g_overlayWarning.c_str());
+    ImGui::TextWrapped("Set a keyboard shortcut before launching the game. Keep this launcher open; "
+                       "Esc closes the in-game overlay.");
     ImGui::PopStyleVar();
 }
 
@@ -814,81 +936,6 @@ static void render_crosshair_preview(const crosshair::Appearance& appearance) {
 
 }
 
-static bool render_crosshair_appearance_controls() {
-    bool changed = false;
-    crosshair::Appearance& appearance = crosshair::appearance_for(g_crosshairOpts, g_crosshairTarget);
-    static const char* shapeItems[] = {"Cross", "Dot", "Cross + dot"};
-    int shapeIndex = appearance.shape == crosshair::Shape::Cross ? 0 :
-        appearance.shape == crosshair::Shape::Dot ? 1 : 2;
-    ImGui::TextUnformatted("Shape");
-
-    ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::Combo("##CrosshairShape", &shapeIndex, shapeItems, IM_ARRAYSIZE(shapeItems))) {
-        appearance.shape = shapeIndex == 0 ? crosshair::Shape::Cross :
-            shapeIndex == 1 ? crosshair::Shape::Dot : crosshair::Shape::CrossDot;
-        changed = true;
-    }
-
-
-    auto labeled_slider = [](const char* label, const char* id, int* value, int low, int high) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(label);
-
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(-1.0f);
-        const bool changed = ImGui::SliderInt(id, value, low, high);
-
-        return changed;
-    };
-    if (appearance.shape != crosshair::Shape::Dot) {
-        if (labeled_slider("Arm length (1080p ref px)", "##ArmLength", &appearance.length, 1, 40)) changed = true;
-        if (labeled_slider("Center gap", "##CenterGap", &appearance.gap, 0, 30)) changed = true;
-        if (labeled_slider("Inward reach", "##InwardReach", &appearance.inwardReach, 0, 96)) changed = true;
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-            ImGui::SetTooltip("Extends arms into the spread-created gap, up to the configured Center gap.\n"
-                              "Outer tips still follow spread. No effect in depth-scaled modes.");
-        if (labeled_slider("Line thickness", "##LineThickness", &appearance.thickness, 1, 8)) changed = true;
-    }
-    if (appearance.shape != crosshair::Shape::Cross &&
-        labeled_slider("Dot size", "##DotSize", &appearance.dotSize, 1, 12)) changed = true;
-
-    if (ImGui::Checkbox("Outline", &appearance.outline)) changed = true;
-
-    if (appearance.outline) {
-        ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("Width");
-
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::SliderInt("##OutlineWidth", &appearance.outlineWidth, 1, 4)) changed = true;
-
-    }
-
-    float mainColor[4] = {appearance.color.r, appearance.color.g,
-                          appearance.color.b, appearance.color.a};
-    if (ImGui::ColorEdit4("Reticle color / opacity", mainColor,
-            ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_NoInputs)) {
-        appearance.color = {mainColor[0], mainColor[1], mainColor[2], mainColor[3]};
-        changed = true;
-    }
-
-    float outlineColor[4] = {appearance.outlineColor.r, appearance.outlineColor.g,
-                             appearance.outlineColor.b, appearance.outlineColor.a};
-    if (appearance.outline && ImGui::ColorEdit4("Outline color", outlineColor,
-            ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_NoInputs)) {
-        appearance.outlineColor = {outlineColor[0], outlineColor[1], outlineColor[2], outlineColor[3]};
-        changed = true;
-    }
-
-    if (ImGui::Button("Reset selected appearance")) {
-        appearance = crosshair::Appearance{};
-        changed = true;
-    }
-
-    return changed;
-}
-
 static void render_crosshair_tab(bool gameAttached) {
     bool changed = false;
     if (!g_crosshairWarning.empty())
@@ -947,13 +994,32 @@ static void render_crosshair_tab(bool gameAttached) {
                                                      "Running: stock armed reticle");
 
         }
+        g_desktopSpreadVisible = true;
+        if (g_desktopSpreadPreview && GetForegroundWindow() != g_hwnd) {
+            g_desktopSpreadPreview.reset();
+            if (live) g_crosshairLive.publish_spread(g_crosshairOpts.spreadSpeed);
+        }
+        float speed = g_desktopSpreadPreview.value_or(g_crosshairOpts.spreadSpeed);
+        const auto spread = crosshair::render_spread_controls(speed);
+        if (spread.commit && GetForegroundWindow() == g_hwnd) {
+            const float previous = g_crosshairOpts.spreadSpeed;
+            g_crosshairOpts.spreadSpeed = speed;
+            if (!save_config()) g_crosshairOpts.spreadSpeed = previous;
+            g_desktopSpreadPreview.reset();
+            if (live) g_crosshairLive.publish_spread(g_crosshairOpts.spreadSpeed);
+        } else if (spread.preview && GetForegroundWindow() == g_hwnd) {
+            g_desktopSpreadPreview = speed;
+            if (live) g_crosshairLive.publish_spread(speed);
+        }
+        if (gameAttached && !live) text_disabled_wrapped("Spread response changes apply on the next launch.");
         text_disabled_wrapped("Preview shows the base shape. The game adds spread or applies its textured-mode "
                               "scale, and its target colors override the fill RGB.");
         if (ImGui::Button("Export as Unarmed DDS")) export_armed_texture();
 
         if (!g_textureExportStatus.empty()) text_disabled_wrapped(g_textureExportStatus.c_str());
         ImGui::BeginChild("crosshair_controls", ImVec2(380.0f, 0.0f), true);
-        changed |= render_crosshair_appearance_controls();
+        changed |= crosshair::render_appearance_controls(
+            crosshair::appearance_for(g_crosshairOpts, crosshair::Target::Armed));
         ImGui::EndChild();
         ImGui::SameLine();
         ImGui::BeginChild("crosshair_preview", ImVec2(0.0f, 0.0f), true);
@@ -988,12 +1054,18 @@ static void render_launch_button(const std::vector<std::string>& selected) {
             g_app.fovWarning.clear();
             std::string fatal;
             const bool wantFov = g_fovOpts.enabledForNextLaunch;
+            if (overlay_key_conflicts(g_overlayHotkey)) {
+                g_app.launchFailed = true;
+                g_app.status = "Launch failed: the overlay hotkey conflicts with a launcher binding.";
+                return;
+            }
             const int unarmedScale = g_crosshairOpts.unarmedScaleExponent;
             const crosshair::Appearance* armedProfile = nullptr;
             const crosshair::LaunchOptions* options = nullptr;
             if (g_crosshairOpts.customizeArmed)
                 armedProfile = &crosshair::appearance_for(g_crosshairOpts, crosshair::Target::Armed);
             crosshair::LaunchOptions request;
+            request.spreadSpeed = g_crosshairOpts.spreadSpeed;
             crosshair::TexturePixels texture{};
             if (g_crosshairOpts.liveEditing) {
                 request.live = &g_crosshairLive;
@@ -1007,16 +1079,19 @@ static void render_launch_button(const std::vector<std::string>& selected) {
                 }
                 request.texture = &texture;
             }
-            if (request.live || request.texture) options = &request;
+            if (request.live || request.texture || request.spreadSpeed != 0.0f) options = &request;
             HANDLE childProcess = nullptr;
             DWORD childPid = 0;
             bool fovInstalled = false;
             bool fovControllerAttached = false;
             std::string fovWarning;
+            overlay::LaunchOptions overlayOptions{&g_overlay};
+            std::copy(g_overlayHotkey.keys.begin(), g_overlayHotkey.keys.end(), overlayOptions.hotkey.begin());
             bool ok = patcher::launch_game(g_app.exePath, g_app.workingDir, selected,
                 g_app.definitions, g_app.log, fatal,
                 &childProcess, &childPid, wantFov, &fovInstalled, &fovWarning,
-                unarmedScale, armedProfile, options);
+                unarmedScale, armedProfile, options,
+                g_overlayHotkey.keys.empty() ? nullptr : &overlayOptions);
             g_unarmedScaleInstalled = ok ? unarmedScale : 0;
             g_armedInstalled = ok && armedProfile;
             g_unarmedTextureInstalled = ok && request.texture;
@@ -1033,9 +1108,12 @@ static void render_launch_button(const std::vector<std::string>& selected) {
                 g_fov.detach();
                 g_autowalk.detach();
                 g_autowalk.attach(childProcess, childPid);
+                g_overlayPid = g_overlay.status() ? childPid : 0;
+                g_overlayRunningPatches = 0;
+                for (const auto& id : selected) g_overlayRunningPatches |= overlay_patch(id);
                 childProcess = nullptr; // primary handle ownership transferred
                 if (fovProcess) {
-                    g_fov.attach(fovProcess, childPid);
+                     g_fov.attach(fovProcess, childPid, g_fovOpts.desired);
                     fovProcess = nullptr; // FOV controller owns the duplicate
                     fovControllerAttached = true;
                 }
@@ -1231,6 +1309,220 @@ static void render_ui() {
     ImGui::End();
 }
 
+static bool service_overlay_input() {
+    const auto* requests = g_overlay.requests();
+    if (!requests || !g_overlayPid) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == g_overlayPid &&
+        overlay::fresh(GetTickCount64(), requests->interactiveFrame.load(std::memory_order_acquire),
+                       overlay::inputTimeout);
+}
+
+static overlay::Result set_overlay_patch(uint32_t argument) {
+    using overlay::Result;
+    const auto bit = argument >> 1;
+    if (bit != overlay::FocusPause && bit != overlay::CursorClip && bit != overlay::WindowsLayout)
+        return Result::Invalid;
+    for (size_t i = 0; i < g_app.definitions.size(); ++i) {
+        if (overlay_patch(g_app.definitions[i].str("id")) != bit) continue;
+        const bool before = g_app.enabled[i];
+        g_app.enabled[i] = (argument & 1u) != 0;
+        if (save_config()) return Result::Ok;
+        g_app.enabled[i] = before;
+        return Result::SaveFailed;
+    }
+    return Result::Invalid;
+}
+
+static void cancel_overlay_preview() {
+    if (g_fovBeforeDrag && g_fov.ready()) g_fov.apply(*g_fovBeforeDrag);
+    if (g_reticlePreviewScale) g_crosshairLive.publish(g_crosshairOpts);
+    g_fovBeforeDrag.reset();
+    g_reticlePreviewScale.reset();
+}
+
+static overlay::Result preview_overlay_fov(float degrees) {
+    using overlay::Result;
+    if (!overlay::valid_fov(degrees) || degrees > fov::kTargetMax) return Result::Invalid;
+    if (!g_fov.ready() || !g_fov.has_value() || !overlay::valid_fov(g_fov.value()))
+        return Result::FovUnavailable;
+    const float previous = g_fov.value();
+    if (previous == degrees) return Result::Ok;
+    if (!g_fov.apply(degrees)) return Result::FovUnavailable;
+    if (!g_fovBeforeDrag) g_fovBeforeDrag = previous;
+    return Result::Ok;
+}
+
+static bool overlay_reticle_settings(const overlay::ReticleOptions& settings, crosshair::Settings& candidate) {
+    const auto& words = settings.armed;
+    if (settings.liveEditing > 1 || settings.useTexture > 1 || words[0] > 1 || words[6] > 1 ||
+        words[1] > static_cast<uint32_t>(crosshair::Shape::CrossDot)) return false;
+    for (const auto i : {2, 3, 4, 5, 7, 16})
+        if (words[i] > 96) return false;
+    candidate = g_crosshairOpts;
+    candidate.liveEditing = settings.liveEditing != 0;
+    candidate.useExportedTexture = settings.useTexture != 0;
+    candidate.unarmedScaleExponent = settings.scale;
+    candidate.spreadSpeed = settings.spreadSpeed;
+    candidate.customizeArmed = words[0] != 0;
+    crosshair::appearance_for(candidate, crosshair::Target::Armed) = crosshair::decode_armed(words);
+    std::string error;
+    return crosshair::valid_settings(candidate, error);
+}
+
+static overlay::Result apply_overlay_edit(const overlay::Edit& edit) {
+    using overlay::Action;
+    using overlay::Result;
+    switch (edit.action) {
+    case Action::SetPatch:
+        return set_overlay_patch(edit.argument);
+    case Action::SetFov: {
+        const auto& settings = edit.fov;
+        if (edit.argument > 1 || settings.enabled > 1 || settings.hotkeys > 1 ||
+            !(settings.target >= fov::kMin && settings.target <= fov::kTargetMax) ||
+            !(settings.step >= 0.01f && settings.step <= 10.0f) ||
+            !std::all_of(settings.presets.begin(), settings.presets.end(), overlay::valid_fov))
+            return Result::Invalid;
+        if (edit.argument && g_fov.ready()) {
+            const auto result = preview_overlay_fov(edit.degrees);
+            if (result != Result::Ok) return result;
+        }
+        const auto previous = g_fovOpts;
+        g_fovOpts.enabledForNextLaunch = settings.enabled != 0;
+        g_fovOpts.hotkeysEnabled = settings.hotkeys != 0;
+        g_fovOpts.desired = settings.target;
+        g_fovOpts.step = settings.step;
+        g_fovOpts.presets = settings.presets;
+        if (save_config()) {
+            if (edit.argument) g_fovBeforeDrag.reset();
+            return Result::Ok;
+        }
+        g_fovOpts = previous;
+        return Result::SaveFailed;
+    }
+    case Action::ApplyFov:
+        if (!overlay::valid_fov(edit.degrees)) return Result::Invalid;
+        return g_fov.apply(edit.degrees) ? Result::Ok : Result::FovUnavailable;
+    case Action::RestoreFov:
+        return g_fov.restore() ? Result::Ok : Result::FovUnavailable;
+    case Action::SetReticle: {
+        crosshair::Settings candidate;
+        if (!overlay_reticle_settings(edit.reticle, candidate)) return Result::Invalid;
+        const auto previous = g_crosshairOpts;
+        g_crosshairOpts = candidate;
+        if (!save_config()) {
+            g_crosshairOpts = previous;
+            return Result::SaveFailed;
+        }
+        if (g_crosshairLive.active()) g_crosshairLive.publish(g_crosshairOpts);
+        g_reticlePreviewScale.reset();
+        return Result::Ok;
+    }
+    case Action::ExportReticle:
+        if (edit.argument > 1) return Result::Invalid;
+        return save_armed_texture(edit.argument != 0, g_textureExportStatus) ? Result::Ok : Result::ExportFailed;
+    case Action::SetAutowalk: {
+        if (edit.argument > 1) return Result::Invalid;
+        const bool previous = g_autowalkOpts.enabled;
+        g_autowalkOpts.enabled = edit.argument != 0;
+        if (save_config()) return Result::Ok;
+        g_autowalkOpts.enabled = previous;
+        return Result::SaveFailed;
+    }
+    default:
+        return Result::Invalid;
+    }
+}
+
+static overlay::View overlay_view() {
+    overlay::View view;
+    if (!g_autowalk.walking()) view.flags |= overlay::InputReady;
+    if (g_fov.ready() && g_fov.has_value()) {
+        view.flags |= overlay::FovReady;
+        view.currentFov = g_fov.value();
+        view.initialFov = g_fov.initial_value();
+    }
+    if (g_crosshairLive.active()) view.flags |= overlay::ReticleLive;
+    if (g_armedInstalled) view.flags |= overlay::ReticleArmedInstalled;
+    if (g_unarmedTextureInstalled) view.flags |= overlay::ReticleTextureInstalled;
+    if (g_autowalkOpts.enabled) view.flags |= overlay::AutowalkEnabled;
+    if (exported_texture_exists()) view.flags |= overlay::ExportExists;
+    view.runningUnarmedScale = g_crosshairLive.active() ?
+        g_reticlePreviewScale.value_or(g_crosshairOpts.unarmedScaleExponent) : g_unarmedScaleInstalled;
+    view.runningPatches = g_overlayRunningPatches;
+    for (size_t i = 0; i < g_app.definitions.size(); ++i) {
+        const auto bit = overlay_patch(g_app.definitions[i].str("id"));
+        view.availablePatches |= bit;
+        if (g_app.enabled[i]) view.savedPatches |= bit;
+    }
+    view.fov = {g_fovOpts.enabledForNextLaunch, g_fovOpts.hotkeysEnabled, g_fovOpts.desired,
+                g_fovOpts.step, g_fovOpts.presets};
+    view.reticle = {g_crosshairOpts.liveEditing, g_crosshairOpts.useExportedTexture,
+                    g_crosshairOpts.unarmedScaleExponent,
+                     crosshair::encode_armed(g_crosshairOpts.customizeArmed,
+                         crosshair::appearance_for(g_crosshairOpts, crosshair::Target::Armed)),
+                     g_crosshairOpts.spreadSpeed};
+    return view;
+}
+
+static void service_overlay(bool interactive) {
+    auto* status = g_overlay.status();
+    if (!status) return;
+    const auto* requests = g_overlay.requests();
+    const bool accepting = interactive && !g_autowalk.walking();
+    const bool panelOpen = accepting && overlay::fresh(GetTickCount64(),
+        requests->panelFrame.load(std::memory_order_acquire), overlay::inputTimeout);
+    overlay::Edit edit;
+    uint32_t sequence = 0;
+    uint64_t ack = 0;
+    if (requests->edit.read(edit, sequence) &&
+        sequence != overlay::ticket(status->ack.load(std::memory_order_relaxed))) {
+        using overlay::Action;
+        using overlay::Result;
+        Result result = Result::Invalid;
+        if (edit.action == Action::PreviewFov) {
+            if (panelOpen) result = preview_overlay_fov(edit.degrees);
+        } else if (edit.action == Action::PreviewReticle) {
+            crosshair::Settings candidate;
+            if (panelOpen && g_crosshairLive.active() && overlay_reticle_settings(edit.reticle, candidate)) {
+                g_crosshairLive.publish(candidate);
+                g_reticlePreviewScale = candidate.unarmedScaleExponent;
+                result = Result::Ok;
+            }
+        } else {
+            const bool finalDrag = edit.action == Action::SetReticle ||
+                (edit.action == Action::SetFov && edit.argument == 1);
+            if (!finalDrag) cancel_overlay_preview();
+            if (accepting) result = apply_overlay_edit(edit);
+            if (finalDrag) cancel_overlay_preview();
+        }
+        ack = overlay::reply(sequence, result);
+    }
+    if (!panelOpen) cancel_overlay_preview();
+    const auto view = overlay_view();
+    overlay::View previous;
+    if (!status->view.read(previous, sequence) || std::memcmp(&previous, &view, sizeof(view)) != 0)
+        status->view.publish(view);
+    if (ack) status->ack.store(ack, std::memory_order_release);
+    status->heartbeat.store(GetTickCount64(), std::memory_order_release);
+}
+
+static void tick_game_session() {
+    const bool interactive = service_overlay_input();
+    g_autowalk.tick(g_autowalkOpts, interactive);
+    if (!g_autowalk.attached()) {
+        g_overlay.reset();
+        g_overlayPid = 0;
+        g_crosshairLive.reset();
+        g_fovBeforeDrag.reset();
+        g_reticlePreviewScale.reset();
+        g_desktopSpreadPreview.reset();
+    }
+    g_fov.tick(g_fovOpts, interactive);
+    service_overlay(interactive);
+}
+
 // A fullscreen D3D9 game can leave the launcher's device lost for the entire
 // session. Keep the previous 50 ms device/message retry cadence while both
 // runtime controllers continue polling at roughly 10 ms intervals.
@@ -1238,9 +1530,7 @@ static void wait_for_device() {
     const ULONGLONG until = GetTickCount64() + 50;
     do {
         Sleep(10);
-        g_autowalk.tick(g_autowalkOpts);
-        if (!g_autowalk.attached() && g_crosshairLive.active()) g_crosshairLive.reset();
-        g_fov.tick(g_fovOpts);
+        tick_game_session();
     } while (GetTickCount64() < until);
 }
 
@@ -1325,14 +1615,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR commandLine, int nCmdSh
         // Runtime controllers and process-exit detection run independently of
         // the active tab and D3D device. Autowalk updates the injected-key
         // filter before FOV samples the shared hotkey state.
-        g_autowalk.tick(g_autowalkOpts);
-        if (!g_autowalk.attached() && g_crosshairLive.active()) g_crosshairLive.reset();
-        g_fov.tick(g_fovOpts);
+        tick_game_session();
 
         ImGui_ImplDX9_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
+        g_desktopSpreadVisible = false;
         render_ui();
+        if (!g_desktopSpreadVisible && g_desktopSpreadPreview) {
+            g_desktopSpreadPreview.reset();
+            g_crosshairLive.publish_spread(g_crosshairOpts.spreadSpeed);
+        }
 
         // A fullscreen game exit often changes the display mode and makes our
         // D3D9 device lost. Keep pumping messages and recover automatically so

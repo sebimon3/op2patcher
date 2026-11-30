@@ -5,6 +5,8 @@
 #include "crosshair_fallback_loader.h"
 #include "crosshair_live_session.h"
 #include "startup_debugger.h"
+#include "overlay_install.h"
+#include "overlay_session.h"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -410,12 +412,18 @@ namespace patcher {
                          bool* dynamicFovInstalled, std::string* dynamicFovWarning,
                           int unarmedScaleExponent,
                           const crosshair::Appearance* armedProfile,
-                          const crosshair::LaunchOptions* crosshairOptions) {
+                           const crosshair::LaunchOptions* crosshairOptions,
+                           const overlay::LaunchOptions* overlayOptions) {
         if (childProcess) *childProcess = nullptr;
         if (childPid) *childPid = 0;
         if (dynamicFovInstalled) *dynamicFovInstalled = false;
         if (dynamicFovWarning) dynamicFovWarning->clear();
         if (exePath.empty()) { fatalError = "Game executable path is empty."; return false; }
+        if (overlayOptions && (!overlayOptions->session || !childProcess || !childPid ||
+                               !overlay::valid_hotkey(overlayOptions->hotkey))) {
+            fatalError = "Invalid overlay launch settings.";
+            return false;
+        }
 
         bool fovCandidate = enableDynamicFov;
         const bool keyboardCandidate = std::any_of(definitions.begin(), definitions.end(), [&](const JsonValue& def) {
@@ -428,6 +436,11 @@ namespace patcher {
         }
         if (armedProfile && !crosshair::valid_appearance(*armedProfile, fatalError)) return false;
         const bool live = crosshairOptions && crosshairOptions->live;
+        const float spreadSpeed = crosshairOptions ? crosshairOptions->spreadSpeed : 0.0f;
+        if (!crosshair::valid_spread_speed(spreadSpeed)) {
+            fatalError = "Invalid spread response speed.";
+            return false;
+        }
         const auto* texture = crosshairOptions ? crosshairOptions->texture : nullptr;
         const bool installArmed = live || armedProfile;
         const bool loadRenderer = installArmed || texture;
@@ -436,7 +449,7 @@ namespace patcher {
             fatalError = "Invalid live crosshair options.";
             return false;
         }
-        const bool reticleCandidate = loadRenderer || unarmedScaleExponent != 0;
+        const bool reticleCandidate = loadRenderer || unarmedScaleExponent != 0 || spreadSpeed != 0.0f;
         uint64_t liveAddress = 0, unarmedTextureSlot = 0;
         crosshair::LiveSession liveSession;
         const bool installAtLoad = keyboardCandidate || reticleCandidate;
@@ -444,6 +457,9 @@ namespace patcher {
             ? (reticleCandidate ? "Keyboard layout and Crosshair" : "Keyboard layout patch")
             : "Crosshair";
         crosshairfallback::Payload reticlePayload;
+        crosshairfallback::Payload overlayPayload;
+        overlay::Session overlaySession;
+        overlay::InitRequest overlayRequest;
         uint64_t reticleGameBase = 0;
         crosshairarmed::RelaySlots armedSlots{};
         auto disableFov = [&](const std::string& why) {
@@ -474,6 +490,11 @@ namespace patcher {
         if (fovCandidate && !installAtLoad && !verify_file(exePath, widefov::kEngineHash, engineFile, verificationError))
             disableFov(verificationError);
         if (loadRenderer && !reticlePayload.verify(fatalError)) return false;
+        if (overlayOptions) {
+            if (engineFile.value == INVALID_HANDLE_VALUE &&
+                !verify_file(exePath, widefov::kEngineHash, engineFile, fatalError)) return false;
+            if (!overlayPayload.verify(fatalError, overlay::initExport)) return false;
+        }
 
         STARTUPINFOA si{};
         si.cb = sizeof(si);
@@ -502,7 +523,16 @@ namespace patcher {
         bool ok = true;
         std::vector<const JsonValue*> deferred;
 
-        if (live && !liveSession.map(pi.hProcess, *crosshairOptions->initial, liveAddress, fatalError)) {
+        if (overlayOptions) {
+            overlay::RemotePages pages;
+            ok = overlaySession.map(pi.hProcess, overlayOptions->hotkey, pages, fatalError) &&
+                overlay::install(pi.hProcess, engineFile.value, gameBase, overlayRequest.slots, fatalError);
+            overlayRequest.engine = gameBase;
+            overlayRequest.status = pages.status;
+            overlayRequest.requests = pages.requests;
+        }
+
+        if (ok && live && !liveSession.map(pi.hProcess, *crosshairOptions->initial, liveAddress, fatalError)) {
             log_line(log, fatalError, true);
             TerminateProcess(pi.hProcess, 1);
             DebugActiveProcessStop(pi.dwProcessId);
@@ -513,6 +543,7 @@ namespace patcher {
 
         // The cursor hook must be installed before the game loop starts.
         for (const JsonValue& def : definitions) {
+            if (!ok) break;
             std::string id = def.str("id");
             // Old patch lists may still contain these IDs. Only the explicit
             // next-launch FOV setting can enable the combined feature.
@@ -567,6 +598,9 @@ namespace patcher {
                     if (!crosshairarmed::install_relays(pi.hProcess, startupGameFile.value, xrBase,
                                                         armedSlots, error)) return false;
                 }
+                const uint64_t spreadWord = liveAddress ? liveAddress + offsetof(crosshair::LiveState, spreadSpeedBits) : 0;
+                if (!crosshairarmed::install_spread(pi.hProcess, startupGameFile.value, xrBase,
+                                                   spreadSpeed, spreadWord, error)) return false;
                 return !keyboardCandidate || keyboardlayout::install_game(pi.hProcess, gameBase, xrBase, error);
             };
             if (!startup::install_at_load(pi, L"xrGame.dll", install, fatalError)) {
@@ -577,6 +611,8 @@ namespace patcher {
                 log_line(log, "Keyboard layout: Windows controls text layout; OS label installed.");
             if (unarmedScaleExponent != 0)
                 log_line(log, "Unarmed reticle: native quad scale installed.");
+            if (live || spreadSpeed != 0.0f)
+                log_line(log, "Armed reticle: spread response override available.");
             if (loadRenderer) {
                 const auto initial = armedProfile ? *armedProfile : crosshair::Appearance{};
                 const auto request = crosshairarmed::make_request(reticleGameBase, armedSlots, initial,
@@ -649,6 +685,18 @@ namespace patcher {
             return false;
         }
 
+        if (overlayOptions) {
+            if (!overlayPayload.start_overlay(pi.hProcess, overlayRequest, fatalError)) {
+                log_line(log, "Overlay initialization failed: " + fatalError, true);
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 5000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return false;
+            }
+            *overlayOptions->session = std::move(overlaySession);
+            log_line(log, "Overlay: native frame and input relays verified.");
+        }
         CloseHandle(pi.hThread);
         if (live) *crosshairOptions->live = std::move(liveSession);
         if (childProcess) {

@@ -25,7 +25,7 @@ public:
     // Owns the specific child handle, even when Autowalk is disabled. Never kills it.
     void attach(HANDLE process, DWORD pid);
     void detach();
-    void tick(const Settings& settings);
+    void tick(const Settings& settings, bool suspended = false);
     bool attached() const { return process_ != nullptr; }
     DWORD pid() const { return pid_; }
     bool ready() const { return ready_; }

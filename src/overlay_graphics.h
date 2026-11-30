@@ -1,0 +1,44 @@
+#pragma once
+
+#include "overlay_panel.h"
+#include <d3d9.h>
+
+struct ImGuiContext;
+
+namespace overlay {
+
+class Graphics {
+public:
+    struct Frame {
+        HWND window = nullptr;
+        UINT width = 0;
+        UINT height = 0;
+    };
+
+    Graphics() = default;
+    Graphics(const Graphics&) = delete;
+    Graphics& operator=(const Graphics&) = delete;
+    // Only the engine's frame thread may call these functions.
+    bool inspect(IDirect3DDevice9& device, Frame& frame);
+    bool draw(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
+              const Status& status, Requests& requests);
+    void motion(float dx, float dy, const Frame& frame);
+    void button(unsigned index, bool down);
+    void wheel(float delta);
+    void close();
+    void invalidate_before_reset(IDirect3DDevice9& device);
+    void reset_result(IDirect3DDevice9& device, HRESULT result);
+    void shutdown();
+
+private:
+    bool init(IDirect3DDevice9& device);
+    Panel panel_;
+    ImGuiContext* context_ = nullptr;
+    IDirect3DDevice9* device_ = nullptr;
+    bool resetting_ = false;
+    bool active_ = false;
+    uint64_t lastFrame_ = 0;
+    float x_ = 0, y_ = 0;
+};
+
+} // namespace overlay
