@@ -9,6 +9,8 @@ struct LogLine {
     bool isError = false;
 };
 
+namespace crosshair { struct Appearance; struct LaunchOptions; }
+
 namespace patcher {
     bool launch_game(
         const std::string& exePath,
@@ -21,5 +23,8 @@ namespace patcher {
         DWORD* childPid = nullptr,
         bool enableDynamicFov = false,
         bool* dynamicFovInstalled = nullptr,
-        std::string* dynamicFovWarning = nullptr);
+        std::string* dynamicFovWarning = nullptr,
+        int unarmedScaleExponent = 0,
+        const crosshair::Appearance* armedProfile = nullptr,
+        const crosshair::LaunchOptions* crosshairOptions = nullptr);
 }

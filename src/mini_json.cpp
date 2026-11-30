@@ -1,7 +1,8 @@
 #include "mini_json.h"
+#include <charconv>
 #include <cctype>
-#include <cstdlib>
 #include <cstring>
+#include <system_error>
 
 namespace {
     struct Parser {
@@ -34,21 +35,72 @@ namespace {
         }
 
         bool number(JsonValue& v) {
-            size_t start = i;
-            if (i < s.size() && s[i] == '-') ++i;
-            while (i < s.size() && std::isdigit((unsigned char)s[i])) ++i;
+            const size_t start = i;
+            if (s[i] == '-') ++i;
+            if (i >= s.size()) { fail("invalid number"); return false; }
+
+            if (s[i] == '0') {
+                ++i;
+                if (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+                    fail("leading zero in number");
+                    return false;
+                }
+            } else if (s[i] >= '1' && s[i] <= '9') {
+                do { ++i; } while (i < s.size() && s[i] >= '0' && s[i] <= '9');
+            } else {
+                fail("invalid number");
+                return false;
+            }
+
             if (i < s.size() && s[i] == '.') {
                 ++i;
-                while (i < s.size() && std::isdigit((unsigned char)s[i])) ++i;
+                const size_t fraction_start = i;
+                while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+                if (i == fraction_start) {
+                    fail("fraction requires at least one digit");
+                    return false;
+                }
             }
+
             if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
                 ++i;
                 if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
-                while (i < s.size() && std::isdigit((unsigned char)s[i])) ++i;
+                const size_t exponent_start = i;
+                while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+                if (i == exponent_start) {
+                    fail("exponent requires at least one digit");
+                    return false;
+                }
             }
-            if (i == start) { fail("invalid number"); return false; }
+
+            // Validate RFC 8259 syntax above, then convert without consulting
+            // the process locale. Unlike strtod, this rejects partial parses.
+            // Values outside finite double range are rejected deliberately:
+            // strtod previously rounded underflow to zero and overflow to
+            // infinity; representable subnormal values remain supported.
+            double parsed = 0.0;
+            const char* first = s.data() + start;
+            const char* last = s.data() + i;
+            const auto result = std::from_chars(first, last, parsed, std::chars_format::general);
+            if (result.ec == std::errc::result_out_of_range) {
+                fail("number outside double range");
+                return false;
+            }
+            if (result.ec != std::errc{} || result.ptr != last) {
+                fail("invalid number");
+                return false;
+            }
+            if (parsed == 0.0) {
+                for (const char* p = first; p < last && *p != 'e' && *p != 'E'; ++p) {
+                    if (*p >= '1' && *p <= '9') {
+                        fail("number underflows double range");
+                        return false;
+                    }
+                }
+            }
+
             v.type = JsonValue::Number;
-            v.number = std::strtod(s.substr(start, i - start).c_str(), nullptr);
+            v.number = parsed;
             return true;
         }
 

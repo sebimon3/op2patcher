@@ -1,6 +1,9 @@
 #include "patcher.h"
 #include "wide_fov_patch.h"
 #include "keyboard_layout_patch.h"
+#include "crosshair_resize_patch.h"
+#include "crosshair_fallback_loader.h"
+#include "crosshair_live_session.h"
 #include "startup_debugger.h"
 #include <cstdint>
 #include <cstdlib>
@@ -404,7 +407,10 @@ namespace patcher {
                      const std::vector<JsonValue>& definitions,
                      std::vector<LogLine>& log, std::string& fatalError,
                      HANDLE* childProcess, DWORD* childPid, bool enableDynamicFov,
-                     bool* dynamicFovInstalled, std::string* dynamicFovWarning) {
+                         bool* dynamicFovInstalled, std::string* dynamicFovWarning,
+                          int unarmedScaleExponent,
+                          const crosshair::Appearance* armedProfile,
+                          const crosshair::LaunchOptions* crosshairOptions) {
         if (childProcess) *childProcess = nullptr;
         if (childPid) *childPid = 0;
         if (dynamicFovInstalled) *dynamicFovInstalled = false;
@@ -416,15 +422,39 @@ namespace patcher {
             return def.str("type") == "keyboard_layout" &&
                    std::find(enabledIds.begin(), enabledIds.end(), def.str("id")) != enabledIds.end();
         });
+        if (unarmedScaleExponent < -1 || unarmedScaleExponent > 2) {
+            fatalError = "Invalid Unarmed reticle scale.";
+            return false;
+        }
+        if (armedProfile && !crosshair::valid_appearance(*armedProfile, fatalError)) return false;
+        const bool live = crosshairOptions && crosshairOptions->live;
+        const auto* texture = crosshairOptions ? crosshairOptions->texture : nullptr;
+        const bool installArmed = live || armedProfile;
+        const bool loadRenderer = installArmed || texture;
+        if (live && (!crosshairOptions->initial || !childProcess ||
+                     !crosshair::valid_settings(*crosshairOptions->initial, fatalError))) {
+            fatalError = "Invalid live crosshair options.";
+            return false;
+        }
+        const bool reticleCandidate = loadRenderer || unarmedScaleExponent != 0;
+        uint64_t liveAddress = 0, unarmedTextureSlot = 0;
+        crosshair::LiveSession liveSession;
+        const bool installAtLoad = keyboardCandidate || reticleCandidate;
+        const std::string loadPatch = keyboardCandidate
+            ? (reticleCandidate ? "Keyboard layout and Crosshair" : "Keyboard layout patch")
+            : "Crosshair";
+        crosshairfallback::Payload reticlePayload;
+        uint64_t reticleGameBase = 0;
+        crosshairarmed::RelaySlots armedSlots{};
         auto disableFov = [&](const std::string& why) {
             fovCandidate = false;
             if (dynamicFovWarning) *dynamicFovWarning = why;
             log_line(log, "Dynamic FOV unavailable: " + why, true);
         };
-        HeldFile engineFile, keyboardGameFile; std::string verificationError;
-        if (keyboardCandidate) {
+        HeldFile engineFile, startupGameFile; std::string verificationError;
+        if (installAtLoad) {
             if (!verify_file(exePath, widefov::kEngineHash, engineFile, verificationError)) {
-                fatalError = "Keyboard layout patch: " + verificationError; return false;
+                fatalError = loadPatch + ": " + verificationError; return false;
             }
             // Use the same Win32 ANSI path semantics as CreateProcessA and
             // verify_file(string), rather than mixing in filesystem UTF-8.
@@ -434,15 +464,16 @@ namespace patcher {
             const DWORD copied = length ? GetFullPathNameA(exePath.c_str(),
                 static_cast<DWORD>(absolute.size()), absolute.data(), &name) : 0;
             if (!copied || copied >= absolute.size() || !name) {
-                fatalError = "Keyboard layout patch: cannot resolve the sibling game DLL."; return false;
+                fatalError = loadPatch + ": cannot resolve the sibling game DLL."; return false;
             }
             const std::string dll = std::string(absolute.data(), name) + "xrGame.dll";
-            if (!verify_file(dll, widefov::kGameHash, keyboardGameFile, verificationError)) {
-                fatalError = "Keyboard layout patch: " + verificationError; return false;
+            if (!verify_file(dll, widefov::kGameHash, startupGameFile, verificationError)) {
+                fatalError = loadPatch + ": " + verificationError; return false;
             }
         }
-        if (fovCandidate && !keyboardCandidate && !verify_file(exePath, widefov::kEngineHash, engineFile, verificationError))
+        if (fovCandidate && !installAtLoad && !verify_file(exePath, widefov::kEngineHash, engineFile, verificationError))
             disableFov(verificationError);
+        if (loadRenderer && !reticlePayload.verify(fatalError)) return false;
 
         STARTUPINFOA si{};
         si.cb = sizeof(si);
@@ -451,7 +482,7 @@ namespace patcher {
         cmdline.push_back('\0');
         const char* cwd = workingDir.empty() ? nullptr : workingDir.c_str();
         if (!CreateProcessA(exePath.c_str(), cmdline.data(), nullptr, nullptr, FALSE,
-                            CREATE_SUSPENDED | (keyboardCandidate ? DEBUG_ONLY_THIS_PROCESS : 0), nullptr, cwd, &si, &pi)) {
+                            CREATE_SUSPENDED | (installAtLoad ? DEBUG_ONLY_THIS_PROCESS : 0), nullptr, cwd, &si, &pi)) {
             fatalError = "CreateProcess failed (Win32 error " + std::to_string(GetLastError()) + ").";
             return false;
         }
@@ -460,7 +491,7 @@ namespace patcher {
         if (!image_base(pi.hProcess, gameBase)) {
             log_line(log, "Cannot read the child's PEB image base", true);
             TerminateProcess(pi.hProcess, 1);
-            if (keyboardCandidate) DebugActiveProcessStop(pi.dwProcessId);
+            if (installAtLoad) DebugActiveProcessStop(pi.dwProcessId);
             CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
             fatalError = "Could not read the suspended process image base.";
             return false;
@@ -470,6 +501,15 @@ namespace patcher {
 
         bool ok = true;
         std::vector<const JsonValue*> deferred;
+
+        if (live && !liveSession.map(pi.hProcess, *crosshairOptions->initial, liveAddress, fatalError)) {
+            log_line(log, fatalError, true);
+            TerminateProcess(pi.hProcess, 1);
+            DebugActiveProcessStop(pi.dwProcessId);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return false;
+        }
 
         // The cursor hook must be installed before the game loop starts.
         for (const JsonValue& def : definitions) {
@@ -502,30 +542,58 @@ namespace patcher {
         if (!ok) {
             log_line(log, "Patch failed - terminating the game process.", true);
             TerminateProcess(pi.hProcess, 1);
-            if (keyboardCandidate) DebugActiveProcessStop(pi.dwProcessId);
+            if (installAtLoad) DebugActiveProcessStop(pi.dwProcessId);
             CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
             if (fatalError.empty()) fatalError = "One or more patches failed verification. See the log for details.";
             return false;
         }
 
-        if (keyboardCandidate) {
-            log_line(log, "Keyboard layout: waiting for xrGame.dll's pre-initialization load event.");
+        if (installAtLoad) {
+            log_line(log, loadPatch + ": waiting for xrGame.dll's pre-initialization load event.");
             const auto install = [&](HANDLE file, uint64_t xrBase, std::string& error) {
                 BY_HANDLE_FILE_INFORMATION expected{}, actual{};
-                if (!GetFileInformationByHandle(keyboardGameFile.value, &expected) ||
+                if (!GetFileInformationByHandle(startupGameFile.value, &expected) ||
                     !GetFileInformationByHandle(file, &actual) ||
                     expected.dwVolumeSerialNumber != actual.dwVolumeSerialNumber ||
                     expected.nFileIndexHigh != actual.nFileIndexHigh || expected.nFileIndexLow != actual.nFileIndexLow) {
-                    error = "Keyboard layout: the loader selected a different game DLL than the verified, locked file.";
+                    error = loadPatch + ": the loader selected a different game DLL than the verified, locked file.";
                     return false;
                 }
-                return keyboardlayout::install_game(pi.hProcess, gameBase, xrBase, error);
+                reticleGameBase = xrBase;
+                if (!crosshairresize::install_options(pi.hProcess, startupGameFile.value, xrBase,
+                        unarmedScaleExponent, liveAddress, texture != nullptr, unarmedTextureSlot, error))
+                    return false;
+                if (installArmed) {
+                    if (!crosshairarmed::install_relays(pi.hProcess, startupGameFile.value, xrBase,
+                                                        armedSlots, error)) return false;
+                }
+                return !keyboardCandidate || keyboardlayout::install_game(pi.hProcess, gameBase, xrBase, error);
             };
             if (!startup::install_at_load(pi, L"xrGame.dll", install, fatalError)) {
-                log_line(log, "Keyboard layout patch failed: " + fatalError, true);
+                log_line(log, loadPatch + " failed: " + fatalError, true);
                 CloseHandle(pi.hThread); CloseHandle(pi.hProcess); return false;
             }
-            log_line(log, "Keyboard layout: Windows controls text layout; OS label installed; startup debugger detached.");
+            if (keyboardCandidate)
+                log_line(log, "Keyboard layout: Windows controls text layout; OS label installed.");
+            if (unarmedScaleExponent != 0)
+                log_line(log, "Unarmed reticle: native quad scale installed.");
+            if (loadRenderer) {
+                const auto initial = armedProfile ? *armedProfile : crosshair::Appearance{};
+                const auto request = crosshairarmed::make_request(reticleGameBase, armedSlots, initial,
+                                                                  liveAddress, unarmedTextureSlot);
+                if (!reticlePayload.start(pi.hProcess, request, fatalError, texture)) {
+                    log_line(log, fatalError, true);
+                    TerminateProcess(pi.hProcess, 1);
+                    WaitForSingleObject(pi.hProcess, 5000);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    return false;
+                }
+                if (installArmed) log_line(log, "Armed reticle: custom renderer and both draw relays verified.");
+                if (live) log_line(log, "Crosshair: live Armed profile and Unarmed scale enabled.");
+                if (texture) log_line(log, "Unarmed reticle: exported DDS loaded for the native quad.");
+            }
+            log_line(log, "Startup debugger detached.");
         } else if (ResumeThread(pi.hThread) == (DWORD)-1) {
             DWORD error = GetLastError();
             TerminateProcess(pi.hProcess, 1);
@@ -582,6 +650,7 @@ namespace patcher {
         }
 
         CloseHandle(pi.hThread);
+        if (live) *crosshairOptions->live = std::move(liveSession);
         if (childProcess) {
             *childProcess = pi.hProcess;
             if (childPid) *childPid = pi.dwProcessId;

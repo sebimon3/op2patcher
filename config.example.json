@@ -2,6 +2,30 @@
   "gameExe": "",
   "workingDir": "",
   "enabled": [],
+  "crosshair": {
+    "enabled": false,
+    "customizeArmed": false,
+    "liveEditing": false,
+    "useExportedTexture": false,
+    "unarmedScale": 1,
+    "armedEnabled": true,
+    "unarmedEnabled": true,
+    "shareAppearance": true,
+    "shared": {
+      "shape": "cross",
+      "length": 12,
+      "gap": 5,
+      "thickness": 2,
+      "dotSize": 2,
+      "color": [1, 1, 1, 0.9],
+      "outline": true,
+      "outlineColor": [0, 0, 0, 1],
+      "outlineWidth": 1,
+      "inwardReach": 0
+    },
+    "dynamicBehavior": "preserve_stock",
+    "targetColorBehavior": "preserve_stock"
+  },
   "fov": {
     "enabled": false,
     "desired": 67.5,

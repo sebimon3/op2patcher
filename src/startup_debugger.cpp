@@ -69,7 +69,7 @@ bool install_at_load(PROCESS_INFORMATION& child, const wchar_t* library,
                 }
                 break;
             case EXIT_PROCESS_DEBUG_EVENT:
-                error = "Child exited before keyboard-layout hooks were installed (code " +
+                error = "Child exited before the startup patches were installed (code " +
                         std::to_string(event.u.ExitProcess.dwExitCode) + ").";
                 break;
             }

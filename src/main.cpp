@@ -20,6 +20,9 @@
 #include "autowalk.h"
 #include "style.h"
 #include "game_paths.h"
+#include "crosshair_config.h"
+#include "crosshair_live_session.h"
+#include "crosshair_geometry.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -57,6 +60,18 @@ static autowalk::Controller g_autowalk;
 
 static fov::Settings g_fovOpts;
 static autowalk::Settings g_autowalkOpts;
+static crosshair::Settings g_crosshairOpts;
+static int g_unarmedScaleInstalled = 0;
+static bool g_armedInstalled = false;
+static crosshair::LiveSession g_crosshairLive;
+static bool g_unarmedTextureInstalled = false;
+static std::string g_textureExportStatus;
+static std::string g_crosshairWarning;
+static crosshair::Target g_crosshairTarget = crosshair::Target::Armed;
+static crosshair::Background g_crosshairBackground = crosshair::Background::Dark;
+static int g_crosshairPreviewZoom = 1;
+static int g_crosshairSampleSpread = 0;
+static bool g_crosshairCenterGuide = false;
 static std::string g_autowalkWarning;
 static hotkeys::Capture g_keyCapture;
 enum class CaptureTarget { None, FovAction, AutowalkToggle };
@@ -64,6 +79,19 @@ static CaptureTarget g_captureTarget = CaptureTarget::None;
 static int g_captureAction = -1;
 static bool g_openCapture = false;
 static std::string g_captureMessage;
+
+static void text_disabled_wrapped(const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+}
+
+static void text_colored_wrapped(const ImVec4& color, const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+
+}
 
 // Which path field is currently being edited ("exe" / "cwd"), plus a one-frame
 // request to focus the InputText as soon as it appears.
@@ -78,6 +106,31 @@ static std::string app_dir() {
     std::string s(path);
     size_t slash = s.find_last_of("\\/");
     return slash == std::string::npos ? s : s.substr(0, slash);
+}
+
+static std::filesystem::path exported_texture_path() {
+    wchar_t path[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!length || length >= MAX_PATH) return {};
+    return std::filesystem::path(path).parent_path() / crosshair::exportedTextureName;
+}
+
+static void export_armed_texture() {
+    const auto path = exported_texture_path();
+    if (path.empty()) {
+        g_textureExportStatus = "Cannot find the launcher directory.";
+        return;
+    }
+    const bool replace = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (replace && MessageBoxW(g_hwnd, L"Replace the existing unarmed-reticle.dds beside the launcher?",
+                               L"Export Armed reticle", MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
+    crosshair::TexturePixels pixels{};
+    std::string error;
+    if (crosshair::bake_texture(crosshair::appearance_for(g_crosshairOpts, crosshair::Target::Armed), pixels, error) &&
+        crosshair::save_texture(path, pixels, replace, error))
+        g_textureExportStatus = "Saved unarmed-reticle.dds beside the launcher. Select it on the Unarmed page.";
+    else
+        g_textureExportStatus = error;
 }
 
 static std::string join_path(const std::string& dir, const std::string& name) {
@@ -204,6 +257,7 @@ static void load_config() {
         }
     }
     load_autowalk_config(root.find("autowalk"));
+    crosshair::load_settings_from_document(&root, g_crosshairOpts, g_crosshairWarning);
 }
 
 static void save_config() {
@@ -219,6 +273,7 @@ static void save_config() {
         first = false;
     }
     out += "],\n";
+    out += "  \"crosshair\": " + crosshair::settings_json(g_crosshairOpts) + ",\n";
     out += "  \"autowalk\": " + autowalk::settings_json(g_autowalkOpts) + ",\n";
     out += "  \"fov\": " + fov::settings_json(g_fovOpts) + "\n}\n";
     write_file(join_path(app_dir(), "config.json"), out);
@@ -292,6 +347,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             return 0;
         case WM_DESTROY:
+            g_crosshairLive.reset();
             // Detach runtime controllers before the window/render teardown. Both
             // controllers close only their handles; neither terminates the game.
             g_autowalk.detach();
@@ -646,6 +702,272 @@ static void render_autowalk_tab() {
     ImGui::PopStyleVar();
 }
 
+static ImU32 crosshair_imgui_color(const crosshair::Color& color) {
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(color.r, color.g, color.b, color.a));
+}
+
+static void draw_crosshair_sample_background(ImDrawList* draw, const ImVec2& origin,
+                                             int width, int height) {
+    const ImVec2 canvasMax(origin.x + width, origin.y + height);
+    if (g_crosshairBackground != crosshair::Background::Busy) {
+        draw->AddRectFilled(origin, canvasMax,
+            crosshair_imgui_color(crosshair::sample_background(g_crosshairBackground, 0, 0)));
+        return;
+    }
+    for (int y = 0; y < height; y += 24) {
+        for (int x = 0; x < width; x += 24) {
+            const ImVec2 tileMin(origin.x + x, origin.y + y);
+            const ImVec2 tileMax(origin.x + (std::min)(x + 24, width),
+                                 origin.y + (std::min)(y + 24, height));
+            draw->AddRectFilled(tileMin, tileMax,
+                crosshair_imgui_color(crosshair::sample_background(g_crosshairBackground, x, y)));
+        }
+    }
+}
+
+static void draw_crosshair_preview_geometry(ImDrawList* draw, const ImVec2& origin,
+                                            const std::vector<crosshair::Primitive>& geometry) {
+    for (const crosshair::Primitive& primitive : geometry) {
+        const ImU32 color = crosshair_imgui_color(primitive.color);
+        if (primitive.kind == crosshair::PrimitiveKind::Rectangle) {
+            draw->AddRectFilled(ImVec2(origin.x + primitive.x0, origin.y + primitive.y0),
+                                ImVec2(origin.x + primitive.x1, origin.y + primitive.y1), color);
+        } else {
+            draw->AddCircleFilled(ImVec2(origin.x + primitive.x0, origin.y + primitive.y0),
+                                  primitive.x1, color, 32);
+        }
+    }
+}
+
+static void render_crosshair_preview(const crosshair::Appearance& appearance) {
+    ImGui::TextUnformatted("Sample preview (illustrative only)");
+
+    ImGui::TextDisabled("Editing: Armed");
+
+
+    auto background_button = [](const char* label, crosshair::Background value) {
+        if (g_crosshairBackground == value) {
+            if (style::colored_button(label, ImGui::GetStyle().Colors[ImGuiCol_HeaderActive], ImVec2(0.0f, 0.0f)))
+                g_crosshairBackground = value;
+        } else if (ImGui::Button(label)) {
+            g_crosshairBackground = value;
+        }
+
+    };
+    background_button("Dark", crosshair::Background::Dark);
+    ImGui::SameLine();
+    background_button("Light", crosshair::Background::Light);
+    ImGui::SameLine();
+    background_button("Busy", crosshair::Background::Busy);
+    ImGui::SameLine();
+    ImGui::TextDisabled("sample scenes");
+
+
+    if (ImGui::Button(g_crosshairPreviewZoom == 1 ? "1x [selected]" : "1x"))
+        g_crosshairPreviewZoom = 1;
+
+    ImGui::SameLine();
+    if (ImGui::Button(g_crosshairPreviewZoom == 2 ? "2x [selected]" : "2x"))
+        g_crosshairPreviewZoom = 2;
+
+    ImGui::SameLine();
+    ImGui::Checkbox("Center guide", &g_crosshairCenterGuide);
+
+
+    ImGui::SetNextItemWidth(138.0f);
+    ImGui::SliderInt("Sample spread", &g_crosshairSampleSpread, 0, 96, "%d px");
+
+
+    const ImVec2 available = ImGui::GetContentRegionAvail();
+    int canvasWidth = static_cast<int>((std::min)(available.x, 351.0f));
+    if (canvasWidth < 101) canvasWidth = 101;
+    if ((canvasWidth % 2) == 0) --canvasWidth;
+    const float footer = ImGui::GetTextLineHeightWithSpacing() *
+        7.0f;
+    const int canvasHeight = static_cast<int>(std::clamp(available.y - footer, 41.0f, 251.0f)) | 1;
+    const ImVec2 canvasMin = ImGui::GetCursorScreenPos();
+    const ImVec2 canvasMax(canvasMin.x + canvasWidth, canvasMin.y + canvasHeight);
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->PushClipRect(canvasMin, canvasMax, true);
+    draw_crosshair_sample_background(draw, canvasMin, canvasWidth, canvasHeight);
+
+    const float centerX = static_cast<float>(canvasWidth / 2) + 0.5f;
+    const float centerY = static_cast<float>(canvasHeight / 2) + 0.5f;
+    if (g_crosshairCenterGuide) {
+        const ImU32 guide = IM_COL32(210, 190, 190, 70);
+        draw->AddLine(ImVec2(canvasMin.x, canvasMin.y + centerY),
+                      ImVec2(canvasMax.x, canvasMin.y + centerY), guide, 1.0f);
+        draw->AddLine(ImVec2(canvasMin.x + centerX, canvasMin.y),
+                      ImVec2(canvasMin.x + centerX, canvasMax.y), guide, 1.0f);
+    }
+    const std::vector<crosshair::Primitive> geometry = crosshair::make_scaled_pixel_geometry(
+        appearance, canvasWidth, canvasHeight, centerX, centerY,
+        static_cast<float>(g_crosshairPreviewZoom),
+        static_cast<float>(g_crosshairSampleSpread * g_crosshairPreviewZoom));
+    draw_crosshair_preview_geometry(draw, canvasMin, geometry);
+    draw->PopClipRect();
+    draw->AddRect(canvasMin, canvasMax, ImGui::GetColorU32(ImGuiCol_Border));
+    ImGui::Dummy(ImVec2(static_cast<float>(canvasWidth), static_cast<float>(canvasHeight)));
+
+    ImGui::Text("Center pixel: (%d, %d)  Zoom: %dx", canvasWidth / 2, canvasHeight / 2,
+                g_crosshairPreviewZoom);
+
+}
+
+static bool render_crosshair_appearance_controls() {
+    bool changed = false;
+    crosshair::Appearance& appearance = crosshair::appearance_for(g_crosshairOpts, g_crosshairTarget);
+    static const char* shapeItems[] = {"Cross", "Dot", "Cross + dot"};
+    int shapeIndex = appearance.shape == crosshair::Shape::Cross ? 0 :
+        appearance.shape == crosshair::Shape::Dot ? 1 : 2;
+    ImGui::TextUnformatted("Shape");
+
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::Combo("##CrosshairShape", &shapeIndex, shapeItems, IM_ARRAYSIZE(shapeItems))) {
+        appearance.shape = shapeIndex == 0 ? crosshair::Shape::Cross :
+            shapeIndex == 1 ? crosshair::Shape::Dot : crosshair::Shape::CrossDot;
+        changed = true;
+    }
+
+
+    auto labeled_slider = [](const char* label, const char* id, int* value, int low, int high) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(label);
+
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1.0f);
+        const bool changed = ImGui::SliderInt(id, value, low, high);
+
+        return changed;
+    };
+    if (appearance.shape != crosshair::Shape::Dot) {
+        if (labeled_slider("Arm length (1080p ref px)", "##ArmLength", &appearance.length, 1, 40)) changed = true;
+        if (labeled_slider("Center gap", "##CenterGap", &appearance.gap, 0, 30)) changed = true;
+        if (labeled_slider("Inward reach", "##InwardReach", &appearance.inwardReach, 0, 96)) changed = true;
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("Extends arms into the spread-created gap, up to the configured Center gap.\n"
+                              "Outer tips still follow spread. No effect in depth-scaled modes.");
+        if (labeled_slider("Line thickness", "##LineThickness", &appearance.thickness, 1, 8)) changed = true;
+    }
+    if (appearance.shape != crosshair::Shape::Cross &&
+        labeled_slider("Dot size", "##DotSize", &appearance.dotSize, 1, 12)) changed = true;
+
+    if (ImGui::Checkbox("Outline", &appearance.outline)) changed = true;
+
+    if (appearance.outline) {
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Width");
+
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::SliderInt("##OutlineWidth", &appearance.outlineWidth, 1, 4)) changed = true;
+
+    }
+
+    float mainColor[4] = {appearance.color.r, appearance.color.g,
+                          appearance.color.b, appearance.color.a};
+    if (ImGui::ColorEdit4("Reticle color / opacity", mainColor,
+            ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_NoInputs)) {
+        appearance.color = {mainColor[0], mainColor[1], mainColor[2], mainColor[3]};
+        changed = true;
+    }
+
+    float outlineColor[4] = {appearance.outlineColor.r, appearance.outlineColor.g,
+                             appearance.outlineColor.b, appearance.outlineColor.a};
+    if (appearance.outline && ImGui::ColorEdit4("Outline color", outlineColor,
+            ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_NoInputs)) {
+        appearance.outlineColor = {outlineColor[0], outlineColor[1], outlineColor[2], outlineColor[3]};
+        changed = true;
+    }
+
+    if (ImGui::Button("Reset selected appearance")) {
+        appearance = crosshair::Appearance{};
+        changed = true;
+    }
+
+    return changed;
+}
+
+static void render_crosshair_tab(bool gameAttached) {
+    bool changed = false;
+    if (!g_crosshairWarning.empty())
+        text_colored_wrapped(ImVec4(1.0f, 0.66f, 0.30f, 1.0f), g_crosshairWarning.c_str());
+    bool live = false;
+    live = gameAttached && g_crosshairLive.active();
+    changed |= ImGui::Checkbox("Enable live editing for next launch", &g_crosshairOpts.liveEditing);
+
+    if (gameAttached) {
+        text_disabled_wrapped(live ? "Live editing active for this game." :
+                                     "Live editing is not enabled for this game.");
+    }
+    const ImVec4 selected = ImGui::GetStyle().Colors[ImGuiCol_HeaderActive];
+    for (const auto target : {crosshair::Target::Armed, crosshair::Target::Unarmed}) {
+        const char* label = target == crosshair::Target::Armed ? "Armed" : "Unarmed";
+        const ImVec2 size(100, 0);
+        const bool clicked = target == g_crosshairTarget ? style::colored_button(label, selected, size) :
+            ImGui::Button(label, size);
+        if (clicked) g_crosshairTarget = target;
+
+        if (target == crosshair::Target::Armed) ImGui::SameLine();
+    }
+    ImGui::Separator();
+
+    if (g_crosshairTarget == crosshair::Target::Unarmed) {
+        static const char* sizes[] = {"Half size (0.5x)", "Stock size (1x)", "Double size (2x)", "Quadruple size (4x)"};
+        int index = g_crosshairOpts.unarmedScaleExponent + 1;
+        ImGui::TextUnformatted(live ? "Live scale" : "Scale for next launch");
+
+        ImGui::SetNextItemWidth(240.0f);
+        if (ImGui::Combo("##UnarmedScale", &index, sizes, IM_ARRAYSIZE(sizes))) {
+            g_crosshairOpts.unarmedScaleExponent = index - 1;
+            changed = true;
+        }
+
+        if (gameAttached && !live) {
+            ImGui::Text("Running: %s", sizes[g_unarmedScaleInstalled + 1]);
+
+        }
+        changed |= ImGui::Checkbox("Use exported Armed texture (next launch)", &g_crosshairOpts.useExportedTexture);
+
+        if (gameAttached) {
+            text_disabled_wrapped(g_unarmedTextureInstalled ? "Running with exported texture." :
+                                                              "Running with game texture.");
+        }
+        text_disabled_wrapped("Unarmed uses one texture. Scale adjusts the whole image; "
+                              "the game still controls its distance response and tint.");
+        text_disabled_wrapped("Export from the Armed page to give Unarmed a static design. Its on-screen size "
+                              "depends on the native quad and can differ from the Armed preview.");
+    } else {
+        if (ImGui::Checkbox(live ? "Customize Armed reticle" : "Customize Armed reticle (next launch)",
+                            &g_crosshairOpts.customizeArmed)) {
+            changed = true;
+        }
+
+        if (gameAttached && !live) {
+            ImGui::TextUnformatted(g_armedInstalled ? "Running: custom armed profile installed" :
+                                                     "Running: stock armed reticle");
+
+        }
+        text_disabled_wrapped("Preview shows the base shape. The game adds spread or applies its textured-mode "
+                              "scale, and its target colors override the fill RGB.");
+        if (ImGui::Button("Export as Unarmed DDS")) export_armed_texture();
+
+        if (!g_textureExportStatus.empty()) text_disabled_wrapped(g_textureExportStatus.c_str());
+        ImGui::BeginChild("crosshair_controls", ImVec2(380.0f, 0.0f), true);
+        changed |= render_crosshair_appearance_controls();
+        ImGui::EndChild();
+        ImGui::SameLine();
+        ImGui::BeginChild("crosshair_preview", ImVec2(0.0f, 0.0f), true);
+        render_crosshair_preview(crosshair::appearance_for(g_crosshairOpts, crosshair::Target::Armed));
+        ImGui::EndChild();
+    }
+    if (changed) {
+        if (live) g_crosshairLive.publish(g_crosshairOpts);
+        save_config();
+    }
+}
+
 static std::vector<std::string> selected_patch_ids() {
     std::vector<std::string> selected;
     for (size_t k = 0; k < g_app.definitions.size(); ++k) {
@@ -668,6 +990,26 @@ static void render_launch_button(const std::vector<std::string>& selected) {
             g_app.fovWarning.clear();
             std::string fatal;
             const bool wantFov = g_fovOpts.enabledForNextLaunch;
+            const int unarmedScale = g_crosshairOpts.unarmedScaleExponent;
+            const crosshair::Appearance* armedProfile = nullptr;
+            const crosshair::LaunchOptions* options = nullptr;
+            if (g_crosshairOpts.customizeArmed)
+                armedProfile = &crosshair::appearance_for(g_crosshairOpts, crosshair::Target::Armed);
+            crosshair::LaunchOptions request;
+            crosshair::TexturePixels texture{};
+            if (g_crosshairOpts.liveEditing) {
+                request.live = &g_crosshairLive;
+                request.initial = &g_crosshairOpts;
+            }
+            if (g_crosshairOpts.useExportedTexture) {
+                if (!crosshair::load_texture(exported_texture_path(), texture, fatal)) {
+                    g_app.launchFailed = true;
+                    g_app.status = "Launch failed: " + fatal;
+                    return;
+                }
+                request.texture = &texture;
+            }
+            if (request.live || request.texture) options = &request;
             HANDLE childProcess = nullptr;
             DWORD childPid = 0;
             bool fovInstalled = false;
@@ -675,7 +1017,11 @@ static void render_launch_button(const std::vector<std::string>& selected) {
             std::string fovWarning;
             bool ok = patcher::launch_game(g_app.exePath, g_app.workingDir, selected,
                 g_app.definitions, g_app.log, fatal,
-                &childProcess, &childPid, wantFov, &fovInstalled, &fovWarning);
+                &childProcess, &childPid, wantFov, &fovInstalled, &fovWarning,
+                unarmedScale, armedProfile, options);
+            g_unarmedScaleInstalled = ok ? unarmedScale : 0;
+            g_armedInstalled = ok && armedProfile;
+            g_unarmedTextureInstalled = ok && request.texture;
             HANDLE fovProcess = nullptr;
             if (ok && childProcess && wantFov && fovInstalled) {
                 if (!DuplicateHandle(GetCurrentProcess(), childProcess, GetCurrentProcess(),
@@ -708,7 +1054,9 @@ static void render_launch_button(const std::vector<std::string>& selected) {
             save_config();
             if (ok) {
                 g_app.status = "Launched with " + std::to_string(selected.size()) + " patch(es)." +
-                    (fovControllerAttached ? " Dynamic FOV control attached." : "");
+                    (fovControllerAttached ? " Dynamic FOV control attached." : "") +
+                    (g_unarmedScaleInstalled != 0 || g_armedInstalled || g_crosshairLive.active() || g_unarmedTextureInstalled
+                        ? " Reticle patch installed." : "");
             } else {
                 g_app.launchFailed = true;
                 g_app.status = "Launch failed: " + fatal;
@@ -867,6 +1215,10 @@ static void render_ui() {
             ImGui::PopStyleVar(); // ItemSpacing
             style::end_padded_tab_item();
         }
+        if (style::begin_padded_tab_item("Crosshair")) {
+            render_crosshair_tab(g_autowalk.attached());
+            style::end_padded_tab_item();
+        }
         if (style::begin_padded_tab_item("FOV")) {
             render_fov_tab();
             style::end_padded_tab_item();
@@ -889,9 +1241,11 @@ static void wait_for_device() {
     do {
         Sleep(10);
         g_autowalk.tick(g_autowalkOpts);
+        if (!g_autowalk.attached() && g_crosshairLive.active()) g_crosshairLive.reset();
         g_fov.tick(g_fovOpts);
     } while (GetTickCount64() < until);
 }
+
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR commandLine, int nCmdShow) {
     const int workerExitCode = autowalk::worker_command(commandLine);
@@ -974,6 +1328,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR commandLine, int nCmdSh
         // the active tab and D3D device. Autowalk updates the injected-key
         // filter before FOV samples the shared hotkey state.
         g_autowalk.tick(g_autowalkOpts);
+        if (!g_autowalk.attached() && g_crosshairLive.active()) g_crosshairLive.reset();
         g_fov.tick(g_fovOpts);
 
         ImGui_ImplDX9_NewFrame();
