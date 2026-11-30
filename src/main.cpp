@@ -893,9 +893,8 @@ static void render_crosshair_tab(bool gameAttached) {
     bool changed = false;
     if (!g_crosshairWarning.empty())
         text_colored_wrapped(ImVec4(1.0f, 0.66f, 0.30f, 1.0f), g_crosshairWarning.c_str());
-    bool live = false;
-    live = gameAttached && g_crosshairLive.active();
-    changed |= ImGui::Checkbox("Enable live editing for next launch", &g_crosshairOpts.liveEditing);
+    const bool live = gameAttached && g_crosshairLive.active();
+    changed |= ImGui::Checkbox("Enable live editing", &g_crosshairOpts.liveEditing);
 
     if (gameAttached) {
         text_disabled_wrapped(live ? "Live editing active for this game." :
@@ -939,8 +938,7 @@ static void render_crosshair_tab(bool gameAttached) {
         text_disabled_wrapped("Export from the Armed page to give Unarmed a static design. Its on-screen size "
                               "depends on the native quad and can differ from the Armed preview.");
     } else {
-        if (ImGui::Checkbox(live ? "Customize Armed reticle" : "Customize Armed reticle (next launch)",
-                            &g_crosshairOpts.customizeArmed)) {
+        if (ImGui::Checkbox("Customize Armed reticle", &g_crosshairOpts.customizeArmed)) {
             changed = true;
         }
 
