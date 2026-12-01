@@ -336,6 +336,11 @@ uintptr_t chase_level(uintptr_t base, uintptr_t actor) {
         !read<uintptr_t>(actor, externalInputHandler) ? level : 0;
 }
 
+uintptr_t headlamp_camera(uintptr_t actor) {
+    const auto base = gameBase.load(std::memory_order_acquire);
+    return camera(actor, chase_level(base, actor) ? Chase : FirstEye);
+}
+
 uint32_t object_id(uintptr_t object) {
     return read<uint32_t>(object, 0xd8) & 0xffff;
 }
@@ -618,7 +623,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeThirdPerson(const thirdp
         reinterpret_cast<uintptr_t>(&select_camera), reinterpret_cast<uintptr_t>(&update_view),
         reinterpret_cast<uintptr_t>(&query_crosshair), reinterpret_cast<uintptr_t>(&get_interaction_hit),
         reinterpret_cast<uintptr_t>(&get_interaction_hit), reinterpret_cast<uintptr_t>(&actor_use),
-        reinterpret_cast<uintptr_t>(&fire_params)
+        reinterpret_cast<uintptr_t>(&fire_params),
+        reinterpret_cast<uintptr_t>(&headlamp_camera), reinterpret_cast<uintptr_t>(&headlamp_camera)
     };
     static_assert(std::size(functions) == thirdperson::SlotCount);
     for (size_t i = 0; i < std::size(functions); ++i)

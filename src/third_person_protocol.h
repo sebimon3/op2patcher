@@ -7,7 +7,7 @@
 namespace thirdperson {
 
 inline constexpr char initExport[] = "InitializeThirdPerson";
-inline constexpr uint32_t version = 5;
+inline constexpr uint32_t version = 6;
 inline constexpr uint32_t initialized = 0x4f503254; // OP2T
 inline constexpr uint32_t actorFovRva = 0x7f23e0;
 inline constexpr uint32_t setCameraRva = 0x827010;
@@ -19,10 +19,12 @@ inline constexpr uint32_t hudRayQueryImport = 0xb88370;
 inline constexpr uint32_t hudRayQueryRva = 0x8c570;
 inline constexpr uint32_t hudHitRva = 0xb62ed0;
 inline constexpr uint32_t actorUseRva = 0x82bc80;
+inline constexpr uint32_t headlampYawCameraSite = 0x8fcbe2;
+inline constexpr uint32_t headlampPitchCameraSite = 0x8fcc72;
 
 enum Slot {
     CameraUpdate, ActorFov, SelectFirstEye, SelectChase, SelectFreelook, ViewUpdate,
-    HudRayQuery, ScheduledHit, UseHit, ActorUse, FireParams, SlotCount
+    HudRayQuery, ScheduledHit, UseHit, ActorUse, FireParams, HeadlampYawCamera, HeadlampPitchCamera, SlotCount
 };
 using Slots = std::array<uint64_t, SlotCount>;
 
@@ -35,6 +37,6 @@ struct InitRequest {
     Settings settings{};
     uint64_t live = 0;
 };
-static_assert(sizeof(InitRequest) == 136);
+static_assert(sizeof(InitRequest) == 152);
 
 } // namespace thirdperson

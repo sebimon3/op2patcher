@@ -215,6 +215,20 @@ auto imported_relay(unsigned page, uint64_t import) {
     return code;
 }
 
+auto headlamp_camera_relay(unsigned page) {
+    std::array<uint8_t, 23> code{
+        0x4c,0x8b,0x1d,0,0,0,0,   // mov r11,[rip+slot]
+        0x4d,0x85,0xdb,           // test r11,r11
+        0x74,0x03,               // jz stock
+        0x41,0xff,0xe3,          // jmp r11
+        0x48,0x8b,0x81,0x88,0x07,0,0, // stock: mov rax,[rcx+788h]
+        0xc3                     // ret
+    };
+    const auto relative = static_cast<int32_t>(page) - 7;
+    std::memcpy(code.data() + 3, &relative, sizeof(relative));
+    return code;
+}
+
 auto stock_call(uint32_t site, uint32_t target) {
     std::array<uint8_t, 5> call{0xe8};
     const auto displacement = static_cast<int32_t>(target) - static_cast<int32_t>(site + call.size());
@@ -263,11 +277,12 @@ bool install(HANDLE process, HANDLE file, uint64_t base, Slots& slots, std::stri
     constexpr Span spans[]{
         {0x828c9d, 0x39}, {0x7f8487, 0x37}, {0x82e0af, 0x58}, {0x828f17, 0x49},
         {0xb627e0, 0x28b}, {0xb62a70, 0x140}, {hudHitRva, 0x12}, {fireParamsRva, 0x261},
-        {0x800fe2, 0x61}, {0x82c236, 0x3c}, {0x82e3b8, 0x1b}
+        {0x800fe2, 0x61}, {0x82c236, 0x3c}, {0x82e3b8, 0x1b},
+        {0x8fcbc2, 0x12f}
     };
     for (const auto& span : spans) {
         if (!verify_renderer(process, file, base, span.start, span.start - 0xc00, span.size)) {
-            error = "Better third person: native camera or targeting code differs from the verified game.";
+            error = "Better third person: native camera, targeting, or headlamp code differs from the verified game.";
             return false;
         }
     }
@@ -306,6 +321,10 @@ bool install(HANDLE process, HANDLE file, uint64_t base, Slots& slots, std::stri
     }
     constexpr std::array<uint8_t, 6> viewCall{0xff,0x15,0x10,0xf1,0x35,0};
     constexpr std::array<uint8_t, 6> queryCall{0xff,0x15,0x97,0x59,0x02,0};
+    // Both headlamp angle calculations use the actor in RCX and load
+    // cam_FirstEye() with RAX == 0 before applying native inertia.
+    constexpr std::array<uint8_t, 8> headlampCameraLoad{0x48,0x8b,0x84,0x01,0x88,0x07,0,0};
+    const auto headlampRelay = headlamp_camera_relay(page);
     // Load the actor alongside the original HUD argument. The scheduled
     // callback's native receiver is the subobject at actor+0x58.
     const auto publishHit = [&](Slot slot, uint32_t call, const std::array<uint8_t, 8>& loadHud,
@@ -333,7 +352,9 @@ bool install(HANDLE process, HANDLE file, uint64_t base, Slots& slots, std::stri
         publishHit(UseHit, useHitSite, {0x48,0x8b,0x8c,0x24,0x68,0x01,0,0},
             {0x48,0x8b,0x94,0x24,0x08,0x82,0,0}, false) &&
         publish(ActorUse, actorUseSite, stock_call(actorUseSite, actorUseRva), direct_relay(page, base + actorUseRva)) &&
-        install_fire_params(process, base, page, slots[FireParams], error);
+        install_fire_params(process, base, page, slots[FireParams], error) &&
+        publish(HeadlampYawCamera, headlampYawCameraSite, headlampCameraLoad, headlampRelay) &&
+        publish(HeadlampPitchCamera, headlampPitchCameraSite, headlampCameraLoad, headlampRelay);
 }
 } // namespace thirdperson
 
