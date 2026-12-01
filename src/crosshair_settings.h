@@ -42,7 +42,6 @@ struct Appearance {
 struct Settings {
     bool enabled = false;
     bool customizeArmed = false;
-    bool liveEditing = false;
     bool useExportedTexture = false;
     int unarmedScaleExponent = 0; // 2^exponent times the native quad size
     bool armedEnabled = true;

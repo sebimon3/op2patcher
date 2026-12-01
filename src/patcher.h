@@ -11,6 +11,7 @@ struct LogLine {
 
 namespace crosshair { struct Appearance; struct LaunchOptions; }
 namespace overlay { struct LaunchOptions; }
+namespace thirdperson { struct Settings; class LiveSession; }
 
 namespace patcher {
     bool launch_game(
@@ -28,5 +29,7 @@ namespace patcher {
         int unarmedScaleExponent = 0,
         const crosshair::Appearance* armedProfile = nullptr,
         const crosshair::LaunchOptions* crosshairOptions = nullptr,
-        const overlay::LaunchOptions* overlayOptions = nullptr);
+        const overlay::LaunchOptions* overlayOptions = nullptr,
+        const thirdperson::Settings* viewSettings = nullptr,
+        thirdperson::LiveSession* viewLive = nullptr);
 }

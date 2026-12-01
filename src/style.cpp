@@ -114,7 +114,7 @@ namespace style {
         return clicked;
     }
 
-    bool begin_padded_tab_bar(const char* id, float reservedRight) {
+    bool begin_padded_tab_bar(const char* id, float reservedRight, ImGuiTabBarFlags flags) {
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, padded_tab_frame_padding());
         // ImGui draws its tab-bar border from (bottom - 1) to bottom, which
         // leaves the active tab box touching the line. Disable that built-in
@@ -128,7 +128,7 @@ namespace style {
         ImGuiWindow* window = ImGui::GetCurrentWindow();
         const float fullRight = window->WorkRect.Max.x;
         window->WorkRect.Max.x = (std::max)(window->DC.CursorPos.x, fullRight - reservedRight);
-        bool opened = ImGui::BeginTabBar(id);
+        bool opened = ImGui::BeginTabBar(id, flags);
         window->WorkRect.Max.x = fullRight;
         const float lineY = barBottom + 2.0f;
         const float pad = ImGui::GetStyle().WindowPadding.x * 0.5f;
@@ -142,8 +142,7 @@ namespace style {
         return opened;
     }
 
-    bool begin_padded_tab_item(const char* label) {
-        const float uniform = 76.0f;
+    bool begin_padded_tab_item(const char* label, float uniform) {
         const float space = ImGui::CalcTextSize(" ").x;
         const float width = ImGui::CalcTextSize(label).x;
         int pad = (space > 0.0f) ? (int)((uniform - width) * 0.5f / space) : 0;
@@ -152,7 +151,8 @@ namespace style {
         for (int k = 0; k < pad; ++k) padded.push_back(' ');
         padded += label;
         for (int k = 0; k < pad; ++k) padded.push_back(' ');
-        padded += "##";
+        // Keep selection when compact layouts change the visible padding.
+        padded += "###";
         padded += label;
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, padded_tab_frame_padding());
         bool open = ImGui::BeginTabItem(padded.c_str());

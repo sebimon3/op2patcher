@@ -6,7 +6,9 @@
 #include "crosshair_resize_code.h"
 #include "crosshair_spread_code.h"
 #include "crosshair_settings.h"
+#include "near_code_allocation.h"
 #include "overlay_install.h"
+#include "third_person_install.h"
 
 #include <array>
 
@@ -72,7 +74,7 @@ template<size_t Size>
 bool install_code(HANDLE process, uint64_t gameBase, uint32_t siteRva,
                   const std::array<uint8_t,Size>& preimage, const uint8_t* code, size_t codeSize,
                   size_t slotOffset, uint64_t& slot, std::string& error) {
-    static_assert(Size >= 6);
+    static_assert(Size >= 5);
     const uint64_t site = gameBase + siteRva;
     if (!read_matches(process, site, preimage.data(), preimage.size())) {
         error = "Crosshair: renderer site does not match its verified instruction.";
@@ -80,25 +82,15 @@ bool install_code(HANDLE process, uint64_t gameBase, uint32_t siteRva,
     }
 
     const size_t allocationSize = slotOffset ? slotOffset + sizeof(uint64_t) : codeSize;
-    void* allocation = nullptr;
-    for (const uint64_t distance : {0x04000000ULL, 0x08000000ULL, 0x10000000ULL, 0x20000000ULL,
-                                    0x30000000ULL, 0x40000000ULL, 0x50000000ULL, 0x60000000ULL,
-                                    0x70000000ULL}) {
-        for (const auto address : {gameBase + distance, gameBase > distance ? gameBase - distance : 0}) {
-            if (!address) continue;
-            allocation = VirtualAllocEx(process, reinterpret_cast<void*>(address), allocationSize,
-                                        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            if (allocation) break;
-        }
-        if (allocation) break;
-    }
+    const unsigned callOffset = slotOffset ? Size - 5 : 0;
+    const auto callNext = site + callOffset + 5;
+    void* allocation = patchmemory::allocate_near_code(process, allocationSize, callNext, callNext);
     if (!allocation) {
         error = "Crosshair: no code page is available near the verified DLL.";
         return false;
     }
     const auto address = reinterpret_cast<uint64_t>(allocation);
-    const unsigned callOffset = slotOffset ? Size - 5 : 0;
-    const auto displacement = static_cast<int64_t>(address) - static_cast<int64_t>(site + callOffset + 5);
+    const auto displacement = static_cast<int64_t>(address) - static_cast<int64_t>(callNext);
     DWORD previous = 0;
     MEMORY_BASIC_INFORMATION codePage{};
     if (displacement < INT32_MIN || displacement > INT32_MAX ||
@@ -187,6 +179,87 @@ bool install(HANDLE child, HANDLE verifiedEngine, uint64_t engine, Slots& slots,
         publish(MouseRetry, 0x6ff6e, retry, 0x50, true);
 }
 } // namespace overlay
+
+namespace thirdperson {
+namespace {
+auto direct_relay(unsigned page, uint64_t fallback) {
+    std::array<uint8_t, 25> code{
+        0x4c,0x8b,0x1d,0,0,0,0,    // mov r11,[rip+slot]
+        0x4d,0x85,0xdb,            // test r11,r11
+        0x75,0x0a,                 // jnz dispatch
+        0x49,0xbb,0,0,0,0,0,0,0,0, // mov r11,fallback
+        0x41,0xff,0xe3             // dispatch: jmp r11
+    };
+    const auto relative = static_cast<int32_t>(page) - 7;
+    std::memcpy(code.data() + 3, &relative, sizeof(relative));
+    std::memcpy(code.data() + 14, &fallback, sizeof(fallback));
+    return code;
+}
+
+auto imported_relay(unsigned page, uint64_t import) {
+    // Same dispatch as a direct relay. The inactive path dereferences the
+    // import slot at call time, after the game's loader has resolved it.
+    const auto direct = direct_relay(page, import);
+    std::array<uint8_t, 28> code{};
+    std::copy_n(direct.begin(), 22, code.begin());
+    code[11] = 0x0d;
+    constexpr std::array<uint8_t, 6> tail{0x4d,0x8b,0x1b,0x41,0xff,0xe3};
+    std::copy(tail.begin(), tail.end(), code.begin() + 22);
+    return code;
+}
+
+auto stock_call(uint32_t site, uint32_t target) {
+    std::array<uint8_t, 5> call{0xe8};
+    const auto displacement = static_cast<int32_t>(target) - static_cast<int32_t>(site + call.size());
+    std::memcpy(call.data() + 1, &displacement, sizeof(displacement));
+    return call;
+}
+} // namespace
+
+bool install(HANDLE process, HANDLE file, uint64_t base, Slots& slots, std::string& error) {
+    constexpr uint32_t cameraSite = 0x828cb5, fovSite = 0x7f848f, viewSite = 0x828f5a;
+    constexpr std::array<uint32_t, 3> selectionSites{0x82e0c2, 0x82e0e2, 0x82e102};
+    // Match surrounding argument setup as well as native sites. The FOV
+    // patch's near-plane site is outside these spans.
+    struct Span { uint32_t start, size; };
+    constexpr Span spans[]{{0x828c9d, 0x39}, {0x7f8487, 0x37}, {0x82e0af, 0x58}, {0x828f17, 0x49}};
+    for (const auto& span : spans) {
+        if (!verify_renderer(process, file, base, span.start, span.start - 0xc00, span.size)) {
+            error = "Better third person: native camera call context differs from the verified game.";
+            return false;
+        }
+    }
+
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const unsigned page = system.dwPageSize;
+    const auto publish = [&](Slot slot, uint32_t site, const auto& original, const auto& code) {
+        if (install_code(process, base, site, original, code.data(), code.size(), page, slots[slot], error))
+            return true;
+        error = "Better third person: camera relay publication failed (" + error + ")";
+        return false;
+    };
+
+    // Reproduce the displaced RCX load with the added native return slot.
+    constexpr std::array<uint8_t, 8> prefix{0x48,0x8b,0x8c,0x24,0x78,0x01,0,0};
+    constexpr std::array<uint8_t, 11> original{0x48,0x8b,0x8c,0x24,0x70,0x01,0,0,0xff,0x50,0x28};
+    const auto dispatch = crosshairfallback::relay_code(page - static_cast<unsigned>(prefix.size()), 0x28);
+    std::array<uint8_t, prefix.size() + dispatch.size()> code{};
+    std::copy(prefix.begin(), prefix.end(), code.begin());
+    std::copy(dispatch.begin(), dispatch.end(), code.begin() + prefix.size());
+    slots.fill(0);
+    if (!publish(CameraUpdate, cameraSite, original, code) ||
+        !publish(ActorFov, fovSite, stock_call(fovSite, actorFovRva), direct_relay(page, base + actorFovRva)))
+        return false;
+    for (size_t i = 0; i < selectionSites.size(); ++i) {
+        const auto site = selectionSites[i];
+        if (!publish(static_cast<Slot>(SelectFirstEye + i), site, stock_call(site, setCameraRva),
+                     direct_relay(page, base + setCameraRva))) return false;
+    }
+    constexpr std::array<uint8_t, 6> viewCall{0xff,0x15,0x10,0xf1,0x35,0};
+    return publish(ViewUpdate, viewSite, viewCall, imported_relay(page, base + managerUpdateImport));
+}
+} // namespace thirdperson
 
 namespace crosshairarmed {
 bool install_spread(HANDLE process, HANDLE verifiedFile, uint64_t gameBase,

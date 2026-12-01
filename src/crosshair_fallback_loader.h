@@ -4,6 +4,7 @@
 #include "crosshair_armed_protocol.h"
 #include "crosshair_texture.h"
 #include "overlay_protocol.h"
+#include "third_person_protocol.h"
 
 #include <cstddef>
 
@@ -18,6 +19,7 @@ public:
     bool start(HANDLE child, const crosshairarmed::InitRequest& request, std::string& error,
                const crosshair::TexturePixels* texture = nullptr) const;
     bool start_overlay(HANDLE child, const overlay::InitRequest& request, std::string& error) const;
+    bool start_third_person(HANDLE child, const thirdperson::InitRequest& request, std::string& error) const;
 
 private:
     bool start_verified(HANDLE child, const void* request, size_t requestSize, DWORD expectedResult,

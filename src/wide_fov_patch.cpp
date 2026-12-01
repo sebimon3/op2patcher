@@ -1,4 +1,5 @@
 #include "wide_fov_patch.h"
+#include "near_code_allocation.h"
 #include <cstring>
 #include <limits>
 
@@ -175,15 +176,9 @@ bool install_near(HANDLE process, uint64_t gameBase, uint64_t engineBase, std::s
         !match(process, gameBase + kCloseRva, kClose, sizeof(kClose))) {
         error = "xrGame.dll camera prologue, near-plane hook, or constants mismatch."; return false;
     }
-    void* alloc = nullptr;
-    const uint64_t offsets[] = {0x04000000,0x08000000,0x10000000,0x20000000,
-                                0x30000000,0x40000000,0x50000000,0x60000000,0x70000000};
-    for (uint64_t off : offsets) {
-        if (gameBase > UINT64_MAX - off) continue;
-        alloc = VirtualAllocEx(process, reinterpret_cast<void*>(gameBase + off), 4096,
-                               MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (alloc) break;
-    }
+    // The branch and return both need rel32 reach, as do the two RIP-relative
+    // loads of the native near-plane constants.
+    void* alloc = patchmemory::allocate_near_code(process, 4096, hook + 5, gameBase + kNormalRva);
     if (!alloc) { error = "Could not allocate a near-plane trampoline near xrGame.dll."; return false; }
     const uint64_t stub = reinterpret_cast<uint64_t>(alloc);
     std::vector<unsigned char> code;

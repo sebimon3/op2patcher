@@ -1,4 +1,5 @@
 #include "patcher.h"
+#include "game_module_snapshot.h"
 #include "wide_fov_patch.h"
 #include "keyboard_layout_patch.h"
 #include "crosshair_resize_patch.h"
@@ -6,6 +7,8 @@
 #include "crosshair_live_session.h"
 #include "startup_debugger.h"
 #include "overlay_install.h"
+#include "third_person_install.h"
+#include "third_person_live_session.h"
 #include "overlay_session.h"
 #include <cstdint>
 #include <cstdlib>
@@ -125,10 +128,10 @@ namespace {
         return true;
     }
 
-    // Used only after the process resumes: Toolhelp succeeds then.
-    bool module_base_toolhelp(HANDLE process, DWORD pid, const std::string& wanted,
-                              uint64_t& base, size_t& size, std::wstring* imagePath = nullptr) {
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    // The loader list becomes available after the child resumes.
+    bool module_base_toolhelp(DWORD pid, const std::string& wanted,
+                              uint64_t& base, size_t& size, std::wstring& imagePath) {
+        HANDLE snap = game_module::snapshot(pid);
         if (snap == INVALID_HANDLE_VALUE) return false;
         MODULEENTRY32W me{};
         me.dwSize = sizeof(me);
@@ -146,7 +149,7 @@ namespace {
                 if (name == target) {
                     base = (uint64_t)me.modBaseAddr;
                     size = me.modBaseSize;
-                    if (imagePath) *imagePath = me.szExePath;
+                    imagePath = me.szExePath;
                     found = true;
                     break;
                 }
@@ -360,12 +363,11 @@ namespace {
 
     enum class FovInstall { Installed, Unavailable, Unsafe };
 
-    FovInstall install_dynamic_fov(HANDLE process, DWORD pid, uint64_t engineBase,
-                                  uint64_t expectedGameBase, std::string& error) {
-        uint64_t gameBase = 0; size_t imageSize = 0; std::wstring path;
-        if (!module_base_toolhelp(process, pid, "xrGame.dll", gameBase, imageSize, &path) ||
-            gameBase != expectedGameBase || imageSize != 0xE04000 || path.empty()) {
-            error = "Cannot independently identify the loaded xrGame.dll image."; return FovInstall::Unavailable;
+    FovInstall install_dynamic_fov(HANDLE process, uint64_t engineBase,
+                                   uint64_t gameBase, size_t imageSize,
+                                   const std::wstring& path, std::string& error) {
+        if (imageSize != 0xE04000 || path.empty()) {
+            error = "Cannot identify a supported loaded xrGame.dll image."; return FovInstall::Unavailable;
         }
         HeldFile gameFile;
         if (!verify_file(path, widefov::kGameHash, gameFile, error)) {
@@ -413,7 +415,9 @@ namespace patcher {
                           int unarmedScaleExponent,
                           const crosshair::Appearance* armedProfile,
                            const crosshair::LaunchOptions* crosshairOptions,
-                           const overlay::LaunchOptions* overlayOptions) {
+                            const overlay::LaunchOptions* overlayOptions,
+                            const thirdperson::Settings* viewSettings,
+                            thirdperson::LiveSession* viewLive) {
         if (childProcess) *childProcess = nullptr;
         if (childPid) *childPid = 0;
         if (dynamicFovInstalled) *dynamicFovInstalled = false;
@@ -428,6 +432,10 @@ namespace patcher {
         bool fovCandidate = enableDynamicFov;
         const bool keyboardCandidate = std::any_of(definitions.begin(), definitions.end(), [&](const JsonValue& def) {
             return def.str("type") == "keyboard_layout" &&
+                   std::find(enabledIds.begin(), enabledIds.end(), def.str("id")) != enabledIds.end();
+        });
+        const bool thirdPersonCandidate = std::any_of(definitions.begin(), definitions.end(), [&](const JsonValue& def) {
+            return def.str("type") == "third_person" &&
                    std::find(enabledIds.begin(), enabledIds.end(), def.str("id")) != enabledIds.end();
         });
         if (unarmedScaleExponent < -1 || unarmedScaleExponent > 2) {
@@ -452,12 +460,22 @@ namespace patcher {
         const bool reticleCandidate = loadRenderer || unarmedScaleExponent != 0 || spreadSpeed != 0.0f;
         uint64_t liveAddress = 0, unarmedTextureSlot = 0;
         crosshair::LiveSession liveSession;
-        const bool installAtLoad = keyboardCandidate || reticleCandidate;
+        const bool installAtLoad = keyboardCandidate || reticleCandidate || thirdPersonCandidate;
         const std::string loadPatch = keyboardCandidate
-            ? (reticleCandidate ? "Keyboard layout and Crosshair" : "Keyboard layout patch")
-            : "Crosshair";
+            ? (reticleCandidate || thirdPersonCandidate ? "Game patches" : "Keyboard layout patch")
+            : (thirdPersonCandidate ? (reticleCandidate ? "Game patches" : "Better third person") : "Crosshair");
         crosshairfallback::Payload reticlePayload;
         crosshairfallback::Payload overlayPayload;
+        crosshairfallback::Payload thirdPersonPayload;
+        thirdperson::InitRequest thirdPersonRequest;
+        thirdperson::LiveSession viewSession;
+        if (thirdPersonCandidate && viewSettings) {
+            if (!thirdperson::valid_settings(*viewSettings)) {
+                fatalError = "Better third person: invalid View settings.";
+                return false;
+            }
+            thirdPersonRequest.settings = *viewSettings;
+        }
         overlay::Session overlaySession;
         overlay::InitRequest overlayRequest;
         uint64_t reticleGameBase = 0;
@@ -490,6 +508,10 @@ namespace patcher {
         if (fovCandidate && !installAtLoad && !verify_file(exePath, widefov::kEngineHash, engineFile, verificationError))
             disableFov(verificationError);
         if (loadRenderer && !reticlePayload.verify(fatalError)) return false;
+        if (thirdPersonCandidate && !thirdPersonPayload.verify(fatalError, thirdperson::initExport)) {
+            fatalError = "Better third person: " + fatalError;
+            return false;
+        }
         if (overlayOptions) {
             if (engineFile.value == INVALID_HANDLE_VALUE &&
                 !verify_file(exePath, widefov::kEngineHash, engineFile, fatalError)) return false;
@@ -523,6 +545,10 @@ namespace patcher {
         bool ok = true;
         std::vector<const JsonValue*> deferred;
 
+        if (thirdPersonCandidate && viewLive &&
+            !viewSession.map(pi.hProcess, thirdPersonRequest.settings, thirdPersonRequest.live))
+            log_line(log, "View: live settings mapping unavailable; launch settings will still apply.", true);
+
         if (overlayOptions) {
             overlay::RemotePages pages;
             ok = overlaySession.map(pi.hProcess, overlayOptions->hotkey, pages, fatalError) &&
@@ -555,9 +581,8 @@ namespace patcher {
                 if (!apply_cursor_stub(pi.hProcess, def, gameBase, log)) { ok = false; break; }
             } else if (type == "memory") {
                 deferred.push_back(&def);
-            } else if (type == "keyboard_layout") {
-                // Installed below at the loader's debug stop, before any
-                // xrGame.dll initializer can create a text widget.
+            } else if (type == "keyboard_layout" || type == "third_person") {
+                // Installed below at the loader's pre-initialization debug stop.
             } else {
                 log_line(log, "Unknown patch type: " + type, true);
                 ok = false;
@@ -601,6 +626,12 @@ namespace patcher {
                 const uint64_t spreadWord = liveAddress ? liveAddress + offsetof(crosshair::LiveState, spreadSpeedBits) : 0;
                 if (!crosshairarmed::install_spread(pi.hProcess, startupGameFile.value, xrBase,
                                                    spreadSpeed, spreadWord, error)) return false;
+                if (thirdPersonCandidate) {
+                    thirdPersonRequest.game = xrBase;
+                    thirdPersonRequest.engine = gameBase;
+                    if (!thirdperson::install(pi.hProcess, startupGameFile.value, xrBase,
+                                              thirdPersonRequest.slots, error)) return false;
+                }
                 return !keyboardCandidate || keyboardlayout::install_game(pi.hProcess, gameBase, xrBase, error);
             };
             if (!startup::install_at_load(pi, L"xrGame.dll", install, fatalError)) {
@@ -629,6 +660,18 @@ namespace patcher {
                 if (live) log_line(log, "Crosshair: live Armed profile and Unarmed scale enabled.");
                 if (texture) log_line(log, "Unarmed reticle: exported DDS loaded for the native quad.");
             }
+            if (thirdPersonCandidate) {
+                if (!thirdPersonPayload.start_third_person(pi.hProcess, thirdPersonRequest, fatalError)) {
+                    fatalError = "Better third person: " + fatalError;
+                    log_line(log, fatalError, true);
+                    TerminateProcess(pi.hProcess, 1);
+                    WaitForSingleObject(pi.hProcess, 5000);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    return false;
+                }
+                log_line(log, "Better third person: shoulder camera and native ADS relays verified.");
+            }
             log_line(log, "Startup debugger detached.");
         } else if (ResumeThread(pi.hThread) == (DWORD)-1) {
             DWORD error = GetLastError();
@@ -643,21 +686,28 @@ namespace patcher {
         // older pause/FOV features retain their existing deferred path.
         if (!deferred.empty() || fovCandidate) {
             uint64_t xrBase = 0, xrSize = 0;
+            std::wstring xrPath;
             bool found = false;
-            for (int attempt = 0; attempt < 100; ++attempt) {
-                if (module_base_toolhelp(pi.hProcess, pi.dwProcessId, "xrGame.dll", xrBase, xrSize) ||
-                    module_base(pi.hProcess, pi.dwProcessId, "xrGame.dll", xrBase, xrSize)) {
+            const auto deadline = GetTickCount64() + 5000;
+            do {
+                if (module_base_toolhelp(pi.dwProcessId, "xrGame.dll", xrBase, xrSize, xrPath)) {
                     found = true;
                     break;
                 }
+                // A PEB lookup alone doesn't supply the file path FOV must verify.
+                if (!deferred.empty() && !found)
+                    found = module_base(pi.hProcess, pi.dwProcessId, "xrGame.dll", xrBase, xrSize);
+                if (found && !fovCandidate) break;
+                if (WaitForSingleObject(pi.hProcess, 0) != WAIT_TIMEOUT) break;
                 Sleep(50);
-            }
+            } while (GetTickCount64() < deadline);
+            if (fovCandidate && xrPath.empty())
+                disableFov("Could not identify the loaded xrGame.dll within 5 seconds.");
             if (!found) {
                 if (!deferred.empty()) {
                     log_line(log, "xrGame.dll did not load within 5 seconds", true);
                     ok = false;
                 }
-                if (fovCandidate) disableFov("xrGame.dll did not load within 5 seconds.");
             } else {
                 for (const JsonValue* def : deferred) {
                     log_line(log, "Applying: " + def->str("name", def->str("id")));
@@ -665,7 +715,7 @@ namespace patcher {
                 }
                 if (ok && fovCandidate) {
                     std::string error;
-                    const FovInstall result = install_dynamic_fov(pi.hProcess, pi.dwProcessId, gameBase, xrBase, error);
+                    const FovInstall result = install_dynamic_fov(pi.hProcess, gameBase, xrBase, xrSize, xrPath, error);
                     if (result == FovInstall::Installed) {
                         if (dynamicFovInstalled) *dynamicFovInstalled = true;
                         log_line(log, "Dynamic FOV: verified both images; sky and conditional near-plane corrections installed.");
@@ -699,6 +749,7 @@ namespace patcher {
         }
         CloseHandle(pi.hThread);
         if (live) *crosshairOptions->live = std::move(liveSession);
+        if (viewLive) *viewLive = std::move(viewSession);
         if (childProcess) {
             *childProcess = pi.hProcess;
             if (childPid) *childPid = pi.dwProcessId;

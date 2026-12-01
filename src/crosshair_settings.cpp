@@ -178,7 +178,6 @@ std::string serialize_valid_settings(const Settings& settings) {
     out << "{\n";
     out << "  \"enabled\": " << (settings.enabled ? "true" : "false") << ",\n";
     out << "  \"customizeArmed\": " << (settings.customizeArmed ? "true" : "false") << ",\n";
-    out << "  \"liveEditing\": " << (settings.liveEditing ? "true" : "false") << ",\n";
     out << "  \"spreadSpeed\": " << settings.spreadSpeed << ",\n";
     out << "  \"useExportedTexture\": " << (settings.useExportedTexture ? "true" : "false") << ",\n";
     out << "  \"unarmedScale\": " << std::ldexp(1.0, settings.unarmedScaleExponent) << ",\n";
@@ -294,7 +293,6 @@ bool load_settings(const JsonValue* object, Settings& settings, std::string& war
     }
     if (!read_bool(*object, "enabled", parsed.enabled, warning) ||
         !read_bool(*object, "customizeArmed", parsed.customizeArmed, warning) ||
-        !read_bool(*object, "liveEditing", parsed.liveEditing, warning) ||
         !read_bool(*object, "useExportedTexture", parsed.useExportedTexture, warning) ||
         !read_unarmed_scale(*object, parsed.unarmedScaleExponent, warning) ||
         !read_bool(*object, "armedEnabled", parsed.armedEnabled, warning) ||

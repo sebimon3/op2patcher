@@ -1,4 +1,5 @@
 #include "fov_controller.h"
+#include "game_module_snapshot.h"
 
 #include <algorithm>
 #include <cmath>
@@ -6,7 +7,6 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
-#include <tlhelp32.h>
 #include <wincrypt.h>
 
 namespace {
@@ -89,7 +89,7 @@ struct Module {
 };
 
 bool find_module(DWORD pid, Module& result) {
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    HANDLE snapshot = game_module::snapshot(pid);
     if (snapshot == INVALID_HANDLE_VALUE) return false; // retried on the next tick
     MODULEENTRY32W me{};
     me.dwSize = sizeof(me);

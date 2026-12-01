@@ -4,7 +4,7 @@ project(op2patcher LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Build op2patcher with the Visual Studio x64 C++ toolchain and MASM.")
 endif()
-enable_language(ASM_MASM)
+enable_language(ASM_MASM RC)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -13,12 +13,12 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(imgui third_party/imgui-1.93.0)
 set(crosshair_common
     src/crosshair_geometry.cpp src/crosshair_settings.cpp src/crosshair_texture.cpp src/mini_json.cpp)
-set(ui_common src/style.cpp src/hotkeys.cpp src/crosshair_appearance_ui.cpp)
+set(ui_common src/style.cpp src/hotkeys.cpp src/crosshair_appearance_ui.cpp src/third_person_ui.cpp)
 
 add_library(op2_armed_reticle SHARED
     src/crosshair_armed_entry.asm src/crosshair_armed_frame.cpp src/crosshair_armed_payload.cpp
     src/crosshair_fallback_render.cpp ${crosshair_common}
-    src/overlay_runtime.cpp src/overlay_graphics.cpp src/overlay_panel.cpp ${ui_common}
+    src/overlay_runtime.cpp src/overlay_graphics.cpp src/overlay_panel.cpp src/third_person_runtime.cpp ${ui_common}
     ${imgui}/imgui.cpp ${imgui}/imgui_draw.cpp ${imgui}/imgui_tables.cpp ${imgui}/imgui_widgets.cpp
     ${imgui}/backends/imgui_impl_dx9.cpp)
 set_target_properties(op2_armed_reticle PROPERTIES OUTPUT_NAME op2launcher)
@@ -33,7 +33,8 @@ add_custom_target(pin_reticle
 add_dependencies(pin_reticle op2_armed_reticle)
 
 add_executable(op2_launcher WIN32
-    src/main.cpp src/game_paths.cpp src/patcher.cpp src/wide_fov_patch.cpp
+    src/launcher.rc
+    src/main.cpp src/game_paths.cpp src/patcher.cpp src/wide_fov_patch.cpp src/third_person_live_session.cpp
     src/keyboard_layout_patch.cpp src/startup_debugger.cpp src/fov_controller.cpp src/fov_settings.cpp
     src/autowalk.cpp src/autowalk_state.cpp ${ui_common}
     src/crosshair_config.cpp src/crosshair_resize_patch.cpp src/crosshair_fallback_loader.cpp

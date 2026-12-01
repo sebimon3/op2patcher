@@ -3,17 +3,34 @@
 #include "crosshair_appearance_ui.h"
 #include "crosshair_live.h"
 #include "hotkeys.h"
-#include "imgui.h"
+#include "imgui_internal.h"
 #include "style.h"
+#include "third_person_ui.h"
 
 #include <algorithm>
+#include <cfloat>
+#include <cmath>
 
 namespace overlay {
 namespace {
 
-const char* result_text(Result result) {
+constexpr char panelTitle[] = "OP2.2 Patch Manager";
+constexpr ImVec4 muted(0.55f, 0.50f, 0.50f, 1.0f);
+constexpr ImVec4 warning(1.0f, 0.65f, 0.3f, 1.0f);
+constexpr ImVec4 error(1.0f, 0.55f, 0.35f, 1.0f);
+constexpr char const* scaleNames[] = {"0.5x", "1x", "2x", "4x"};
+constexpr char degreesFormat[] = u8"%.1f\u00b0";
+
+const char* result_text(Result result, Action action) {
     switch (result) {
-    case Result::Ok: return "Change applied.";
+    case Result::Ok:
+        switch (action) {
+        case Action::SetPatch: return "Saved for next launch.";
+        case Action::ApplyFov:
+        case Action::RestoreFov: return "FOV updated in this game.";
+        case Action::ExportReticle: return "DDS saved beside the launcher.";
+        default: return "Change saved.";
+        }
     case Result::Invalid: return "The requested value was rejected.";
     case Result::FovUnavailable: return "Dynamic FOV is unavailable for this game.";
     case Result::SaveFailed: return "Could not save the requested setting.";
@@ -22,12 +39,52 @@ const char* result_text(Result result) {
     return "";
 }
 
+void text_wrapped(const char* text, const ImVec4& color = muted) {
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+}
+
+template <typename Draw>
+void draw_tab_page(const char* label, float footerHeight, Draw draw) {
+    if (!ImGui::BeginTabItem(label)) return;
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 5.0f);
+    if (ImGui::BeginChild("page", ImVec2(0.0f, -footerHeight), ImGuiChildFlags_None,
+            ImGuiWindowFlags_NoBackground))
+        draw();
+    ImGui::EndChild();
+    ImGui::EndTabItem();
+}
+
+void draw_footer(const Hotkey& shortcut, const char* message, bool failed, bool& open) {
+    ImGui::Separator();
+    const auto& style = ImGui::GetStyle();
+    const float buttonWidth = ImGui::CalcTextSize("Resume game").x + 2.0f * style.FramePadding.x;
+    const float textWidth = ImGui::GetContentRegionAvail().x - buttonWidth - style.ItemSpacing.x;
+    const float textHeight = 3.0f * ImGui::GetTextLineHeightWithSpacing();
+    ImGui::BeginChild("feedback", ImVec2(textWidth, textHeight), ImGuiChildFlags_None,
+        ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    text_wrapped(message, failed ? error : style.Colors[ImGuiCol_Text]);
+
+    hotkeys::Binding closeBinding;
+    for (uint8_t key : shortcut) if (key) closeBinding.keys.push_back(key);
+    const std::string hint = closeBinding.keys.empty() ? "Esc to resume"
+        : "Esc or " + hotkeys::describe(closeBinding);
+    const bool hintFits = ImGui::CalcTextSize(hint.c_str()).x <= textWidth;
+    ImGui::TextColored(muted, "%s", hintFits ? hint.c_str() : "Esc or overlay shortcut");
+    if (!hintFits) ImGui::SetItemTooltip("%s", hint.c_str());
+    ImGui::EndChild();
+    ImGui::SameLine();
+    if (ImGui::Button("Resume game", ImVec2(buttonWidth, 0.0f))) open = false;
+}
+
 } // namespace
 
 bool Panel::send(const Edit& edit) {
     if (!requests_ || pendingTicket_ || !haveView_ || !(latest_.flags & InputReady))
         return false;
     pendingTicket_ = requests_->edit.publish(edit);
+    if (pendingTicket_) submittedAction_ = edit.action;
     return pendingTicket_ != 0;
 }
 
@@ -38,7 +95,7 @@ void Panel::preview(const Edit& edit) {
 
 void Panel::edit_fov_slider(bool changed, float degrees) {
     const bool live = (latest_.flags & FovReady) != 0;
-    const float previewDegrees = (std::min)(degrees, fov::kTargetMax);
+    const float previewDegrees = std::min(degrees, fov::kTargetMax);
     if (changed) {
         fovDirty_ = true;
         if (live) preview({Action::PreviewFov, 0, previewDegrees});
@@ -50,21 +107,323 @@ void Panel::edit_fov_slider(bool changed, float degrees) {
     }
 }
 
+bool Panel::save_reticle() {
+    reticleDirty_ = true;
+    Edit edit{Action::SetReticle};
+    edit.reticle = reticleDraft_;
+    return send(edit);
+}
+
 void Panel::close() noexcept {
     overwriteConfirm_ = false;
     appearanceDirty_ = false;
     if (!pendingTicket_) {
+        observedAckWord_ = 0;
         fovDirty_ = false;
         reticleDirty_ = false;
+        cameraDirty_ = false;
         patchesDirty_ = false;
     }
 }
 
+void Panel::draw_patches(bool busy) {
+    ImGui::SeparatorText("Startup patches");
+    text_wrapped("Next-launch settings take effect after a restart.");
+    if (!haveView_) return;
+
+    const struct { const char* name; const char* id; uint32_t bit; } patches[] = {
+        {"Keep game running when unfocused", "##focus_pause", FocusPause},
+        {"Confine cursor to game window", "##cursor_clip", CursorClip},
+        {"Use Windows keyboard layout", "##windows_layout", WindowsLayout},
+    };
+    if (!ImGui::BeginTable("Patch states", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+        return;
+    ImGui::TableSetupColumn("Patch", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("This game", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("This game").x);
+    ImGui::TableSetupColumn("Next launch", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Next launch").x);
+    ImGui::TableHeadersRow();
+    for (const auto& patch : patches) {
+        const bool available = (latest_.availablePatches & patch.bit) != 0;
+        const bool running = (latest_.runningPatches & patch.bit) != 0;
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::AlignTextToFramePadding();
+        text_wrapped(patch.name, available ? ImGui::GetStyleColorVec4(ImGuiCol_Text) : muted);
+        ImGui::TableSetColumnIndex(1);
+        ImGui::AlignTextToFramePadding();
+        if (running) ImGui::TextUnformatted("On");
+        else ImGui::TextColored(muted, "%s", available ? "Off" : "-");
+        ImGui::TableSetColumnIndex(2);
+        if (!available) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(muted, "Unavailable");
+            continue;
+        }
+        bool enabled = (savedPatchesDraft_ & patch.bit) != 0;
+        ImGui::BeginDisabled(busy);
+        if (ImGui::Checkbox(patch.id, &enabled)) {
+            savedPatchesDraft_ = enabled ? savedPatchesDraft_ | patch.bit : savedPatchesDraft_ & ~patch.bit;
+            patchesDirty_ = true;
+            send({Action::SetPatch, (patch.bit << 1) | (enabled ? 1u : 0u)});
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (enabled == running) ImGui::TextColored(muted, "%s", enabled ? "On" : "Off");
+        else ImGui::TextColored(warning, "%s", enabled ? "On" : "Off");
+    }
+    ImGui::EndTable();
+}
+
+void Panel::draw_fov(bool busy) {
+    const bool live = (latest_.flags & FovReady) != 0;
+    ImGui::SeparatorText("Live FOV");
+    if (live) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text(u8"Current: %.1f\u00b0    Initial: %.1f\u00b0", latest_.currentFov, latest_.initialFov);
+        const auto& style = ImGui::GetStyle();
+        const float rowWidth = ImGui::GetItemRectSize().x + style.ItemSpacing.x
+            + ImGui::CalcTextSize("Restore initial").x + 2.0f * style.FramePadding.x;
+        if (ImGui::GetContentRegionAvail().x >= rowWidth) ImGui::SameLine();
+        ImGui::BeginDisabled(busy);
+        if (ImGui::Button("Restore initial")) send({Action::RestoreFov});
+        ImGui::EndDisabled();
+    } else if (latest_.flags & FovStarting) {
+        text_wrapped("Waiting for Dynamic FOV to initialize.");
+    } else if (latest_.flags & FovFailed) {
+        text_wrapped("Dynamic FOV is unavailable. See the launcher's FOV tab.", warning);
+    } else if (haveView_) {
+        text_wrapped("Dynamic FOV was off at launch.");
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Target and presets");
+    ImGui::BeginDisabled(busy);
+    bool enabled = fovDraft_.enabled != 0;
+    if (ImGui::Checkbox("Enable Dynamic FOV next launch", &enabled)) {
+        fovDraft_.enabled = enabled ? 1u : 0u;
+        Edit edit{Action::SetFov};
+        edit.fov = fovDraft_;
+        fovDirty_ = send(edit);
+    }
+    if (ImGui::BeginTable("FOV values", 3)) {
+        const float buttonWidth = ImGui::CalcTextSize("Apply target").x + 2.0f * ImGui::GetStyle().FramePadding.x;
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Target FOV").x);
+        ImGui::TableSetupColumn("Degrees", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Apply", ImGuiTableColumnFlags_WidthFixed, buttonWidth);
+        for (int i = 0; i <= static_cast<int>(fovDraft_.presets.size()); ++i) {
+            const bool target = i == 0;
+            float& degrees = target ? fovDraft_.target : fovDraft_.presets[i - 1];
+            ImGui::PushID(i);
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::AlignTextToFramePadding();
+            if (target) ImGui::TextUnformatted("Target FOV");
+            else ImGui::Text("Preset %d", i);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            const bool changed = ImGui::SliderFloat(target ? "##Target FOV" : "##preset",
+                &degrees, fov::kMin, target ? fov::kTargetMax : fov::kMax,
+                degreesFormat, ImGuiSliderFlags_NoInput);
+            edit_fov_slider(changed, degrees);
+            ImGui::TableSetColumnIndex(2);
+            ImGui::BeginDisabled(!live);
+            if (ImGui::Button(target ? "Apply target" : "Apply", ImVec2(buttonWidth, 0.0f)))
+                send({Action::ApplyFov, 0, degrees});
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndDisabled();
+    text_wrapped(live ? "Drag to preview; release to save." : "Edits save for the next launch.");
+    text_wrapped("120+ degrees may flicker. 180 can break rendering.", warning);
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("FOV hotkeys");
+    ImGui::BeginDisabled(busy);
+    bool suspend = fovDraft_.hotkeys == 0;
+    if (ImGui::Checkbox("Suspend FOV hotkeys", &suspend)) {
+        fovDraft_.hotkeys = suspend ? 0u : 1u;
+        Edit edit{Action::SetFov};
+        edit.fov = fovDraft_;
+        fovDirty_ = send(edit);
+    }
+    if (ImGui::GetContentRegionAvail().x >= 390.0f) ImGui::SameLine();
+    ImGui::SetNextItemWidth(108.0f);
+    if (ImGui::SliderFloat("Step", &fovDraft_.step, 0.01f, 10.0f,
+            u8"%.2f\u00b0", ImGuiSliderFlags_NoInput))
+        fovDirty_ = true;
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        Edit edit{Action::SetFov};
+        edit.fov = fovDraft_;
+        fovDirty_ = send(edit);
+    }
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Amount added or removed by the FOV hotkeys.");
+}
+
+void Panel::draw_armed(bool busy) {
+    const bool live = (latest_.flags & ReticleLive) != 0;
+    ImGui::SeparatorText("Armed appearance");
+    bool armedEnabled = reticleDraft_.armed[0] != 0;
+    if (ImGui::Checkbox("Customize Armed reticle", &armedEnabled)) {
+        reticleDraft_.armed[0] = armedEnabled ? 1u : 0u;
+        save_reticle();
+    }
+    if (!live) text_wrapped("Armed edits take effect on the next launch.");
+    else text_wrapped(armedEnabled ? "Armed edits preview in this game." : "Enable customization to see the design in this game.");
+    crosshair::Appearance appearance = crosshair::decode_armed(reticleDraft_.armed);
+    if (crosshair::render_appearance_controls(appearance, true)) {
+        reticleDraft_.armed = crosshair::encode_armed(armedEnabled, appearance);
+        reticleDirty_ = true;
+        appearanceDirty_ = true;
+        if (live && ImGui::IsAnyItemActive()) {
+            Edit edit{Action::PreviewReticle};
+            edit.reticle = reticleDraft_;
+            preview(edit);
+        }
+    }
+    if (appearanceDirty_ && !busy && !ImGui::IsAnyItemActive() && save_reticle())
+        appearanceDirty_ = false;
+}
+
+void Panel::draw_spread() {
+    const bool live = (latest_.flags & ReticleLive) != 0;
+    ImGui::SeparatorText("Spread response");
+    text_wrapped(live ? "Drag to preview spread response in this game."
+                     : "Spread changes take effect on the next launch.");
+    const auto spread = crosshair::render_spread_controls(reticleDraft_.spreadSpeed);
+    if (spread.preview) {
+        reticleDirty_ = true;
+        if (live) {
+            Edit edit{Action::PreviewReticle};
+            edit.reticle = reticleDraft_;
+            preview(edit);
+        }
+    }
+    if (spread.commit) save_reticle();
+}
+
+void Panel::draw_unarmed() {
+    const bool live = (latest_.flags & ReticleLive) != 0;
+    const bool exported = (latest_.flags & ExportExists) != 0;
+    ImGui::SeparatorText("This game");
+    const int runningScale = std::clamp(latest_.runningUnarmedScale + 1, 0, 3);
+    ImGui::Text("%s scale  |  %s texture", scaleNames[runningScale],
+        (latest_.flags & ReticleTextureInstalled) ? "Exported DDS" : "Game");
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Scale");
+    int scale = reticleDraft_.scale + 1;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Unarmed scale");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::SliderInt("##Unarmed scale", &scale, 0, 3,
+            scaleNames[std::clamp(scale, 0, 3)], ImGuiSliderFlags_NoInput)) {
+        reticleDraft_.scale = scale - 1;
+        reticleDirty_ = true;
+        if (live) {
+            Edit edit{Action::PreviewReticle};
+            edit.reticle = reticleDraft_;
+            preview(edit);
+        }
+    }
+    if (reticleDirty_ && ImGui::IsItemDeactivatedAfterEdit()) save_reticle();
+    text_wrapped(live ? "Scale changes preview in this game." : "Scale changes take effect on the next launch.");
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Texture for next launch");
+    bool useTexture = reticleDraft_.useTexture != 0;
+    if (ImGui::Checkbox("Use exported DDS for next launch", &useTexture)) {
+        reticleDraft_.useTexture = useTexture ? 1u : 0u;
+        save_reticle();
+    }
+    if (!exported) {
+        text_wrapped(useTexture ? "No DDS found. Export the Armed design before restarting."
+                               : "Export the Armed design to use it as an Unarmed texture.",
+            useTexture ? warning : muted);
+        if (ImGui::Button("Export DDS")) send({Action::ExportReticle, 0});
+    } else if (!overwriteConfirm_) {
+        text_wrapped("The exported DDS is available beside the launcher.");
+        if (ImGui::Button("Export DDS (file exists)...")) overwriteConfirm_ = true;
+    } else {
+        text_wrapped("Replace the DDS with the current Armed design?", warning);
+        if (ImGui::Button("Confirm overwrite")) {
+            send({Action::ExportReticle, 1});
+            overwriteConfirm_ = false;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) overwriteConfirm_ = false;
+    }
+}
+
+void Panel::draw_crosshair(bool busy) {
+    if (ImGui::BeginTabBar("Reticle targets")) {
+        draw_tab_page("Armed", 0.0f, [&] {
+            ImGui::BeginDisabled(busy);
+            draw_armed(busy);
+            ImGui::EndDisabled();
+            overwriteConfirm_ = false;
+        });
+        draw_tab_page("Unarmed", 0.0f, [&] {
+            ImGui::BeginDisabled(busy);
+            draw_unarmed();
+            ImGui::EndDisabled();
+        });
+        draw_tab_page("Spread", 0.0f, [&] {
+            ImGui::BeginDisabled(busy);
+            draw_spread();
+            ImGui::EndDisabled();
+            overwriteConfirm_ = false;
+        });
+        ImGui::EndTabBar();
+    }
+}
+
+bool Panel::draw_view(bool busy) {
+    ImGui::SeparatorText("Better third person");
+    const bool available = (latest_.availablePatches & BetterThirdPerson) != 0;
+    if (!available) {
+        if (haveView_) text_wrapped("Better third person is unavailable for this game.");
+        return false;
+    }
+    const bool live = (latest_.flags & ViewLive) != 0;
+    const bool savedEnabled = (savedPatchesDraft_ & BetterThirdPerson) != 0;
+    bool enabled = savedEnabled;
+    ImGui::BeginDisabled(busy);
+    const auto changes = thirdperson::render_view_controls(cameraDraft_, enabled, available, live);
+    ImGui::EndDisabled();
+    cameraDirty_ |= changes.changed;
+    if (changes.commit && (enabled != savedEnabled || !thirdperson::same_settings(cameraDraft_, latest_.camera))) {
+        Edit edit{Action::SetView};
+        edit.camera = cameraDraft_;
+        edit.argument = enabled ? 1u : 0u;
+        cameraDirty_ = send(edit);
+    } else if (cameraDirty_ && changes.active && live &&
+               (cameraDraft_.horizontal != latest_.camera.horizontal ||
+                cameraDraft_.vertical != latest_.camera.vertical || changes.changed)) {
+        Edit edit{Action::PreviewView};
+        edit.camera = cameraDraft_;
+        preview(edit);
+    }
+    return changes.active;
+}
+
+void Panel::draw_autowalk(bool busy) {
+    ImGui::SeparatorText("Autowalk");
+    bool enabled = (latest_.flags & AutowalkEnabled) != 0;
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Checkbox("Enable Autowalk", &enabled)) send({Action::SetAutowalk, enabled ? 1u : 0u});
+    ImGui::EndDisabled();
+    text_wrapped("Use the configured shortcut to start or stop walking in this game.");
+    text_wrapped("Change the shortcut on the launcher's Others tab.");
+}
+
 bool Panel::draw(const Status& status, Requests& requests) {
     requests_ = &requests;
-
-    // Process acknowledgments first: successful edits must not be overwritten by
-    // an older view sampled in the same frame.
+    // Read the acknowledgment before sampling settings, so a successful
+    // edit cannot be overwritten by a view from before the acknowledgment.
     const uint64_t ackWord = status.ack.load();
     const uint32_t ackTicket = ticket(ackWord);
     if (ackTicket && ackTicket == pendingTicket_) {
@@ -72,11 +431,10 @@ bool Panel::draw(const Status& status, Requests& requests) {
         pendingTicket_ = 0;
         fovDirty_ = false;
         reticleDirty_ = false;
+        cameraDirty_ = false;
         patchesDirty_ = false;
         appearanceDirty_ = false;
     }
-    const Result ackResult = static_cast<Result>(value(observedAckWord_));
-
     View sampled{};
     uint32_t sampledTicket = 0;
     if (status.view.read(sampled, sampledTicket)) {
@@ -84,297 +442,61 @@ bool Panel::draw(const Status& status, Requests& requests) {
         haveView_ = true;
         if (!fovDirty_) fovDraft_ = sampled.fov;
         if (!reticleDirty_) reticleDraft_ = sampled.reticle;
+        if (!cameraDirty_) cameraDraft_ = sampled.camera;
         if (!patchesDirty_) savedPatchesDraft_ = sampled.savedPatches;
     }
-    (void)sampledTicket;
     const bool ready = haveView_ && (latest_.flags & InputReady) != 0;
     const bool busy = pendingTicket_ != 0 || !ready;
 
-    bool open = true;
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    const float maxWidth = (std::max)(1.0f, display.x - 16.0f);
-    const float maxHeight = (std::max)(1.0f, display.y - 16.0f);
-    ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_Once);
-    ImGui::SetNextWindowSize(ImVec2((std::min)(600.0f, maxWidth),
-                                    (std::min)(440.0f, maxHeight)), ImGuiCond_Once);
-    ImGui::SetNextWindowSizeConstraints(
-        ImVec2((std::min)(340.0f, maxWidth), (std::min)(260.0f, maxHeight)),
-        ImVec2(maxWidth, maxHeight));
-    if (ImGui::Begin("OP2.2 Patch Manager", &open, ImGuiWindowFlags_NoSavedSettings)) {
-        if (!ready) ImGui::TextDisabled("Waiting for launcher input...");
-        if (style::begin_padded_tab_bar("OverlayTabs")) {
-            if (style::begin_padded_tab_item("Patches")) {
-                ImGui::TextDisabled("Next launch settings and current game state");
-                const struct { const char* name; uint32_t bit; } patches[] = {
-                    {"Keep game running when unfocused", FocusPause},
-                    {"Confine cursor to game window", CursorClip},
-                    {"Use Windows keyboard layout", WindowsLayout},
-                };
-                for (const auto& patch : patches) {
-                    if (!(latest_.availablePatches & patch.bit)) {
-                        ImGui::TextDisabled("%s — unavailable", patch.name);
-                        continue;
-                    }
-                    bool enabled = (savedPatchesDraft_ & patch.bit) != 0;
-                    ImGui::BeginDisabled(busy);
-                    const bool changed = ImGui::Checkbox(patch.name, &enabled);
-                    ImGui::EndDisabled();
-                    if (changed) {
-                        savedPatchesDraft_ = enabled
-                            ? savedPatchesDraft_ | patch.bit
-                            : savedPatchesDraft_ & ~patch.bit;
-                        patchesDirty_ = true;
-                        Edit edit{};
-                        edit.action = Action::SetPatch;
-                        edit.argument = (patch.bit << 1) | (enabled ? 1u : 0u);
-                        send(edit);
-                    }
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("%s",
-                        (latest_.runningPatches & patch.bit) ? "running" : "not running");
-                }
-                style::end_padded_tab_item();
-            }
-
-            if (style::begin_padded_tab_item("FOV")) {
-                if (latest_.flags & FovReady)
-                    ImGui::Text("Current: %.1f°    Initial: %.1f°",
-                                latest_.currentFov, latest_.initialFov);
-                else
-                    ImGui::TextDisabled("Current FOV: unavailable");
-                bool enabled = fovDraft_.enabled != 0;
-                ImGui::BeginDisabled(busy);
-                if (ImGui::Checkbox("Enable Dynamic FOV next launch", &enabled)) {
-                    fovDraft_.enabled = enabled ? 1u : 0u;
-                    fovDirty_ = true;
-                    Edit edit{}; edit.action = Action::SetFov; edit.fov = fovDraft_;
-                    send(edit);
-                }
-                ImGui::TextDisabled("When enabled, the saved target is applied at launch.");
-                bool suspend = fovDraft_.hotkeys == 0;
-                if (ImGui::Checkbox("Suspend FOV hotkeys", &suspend)) {
-                    fovDraft_.hotkeys = suspend ? 0u : 1u;
-                    fovDirty_ = true;
-                    Edit edit{}; edit.action = Action::SetFov; edit.fov = fovDraft_;
-                    send(edit);
-                }
-
-                constexpr char targetLabel[] = "Target FOV";
-                const float labelWidth = ImGui::CalcTextSize(targetLabel).x + ImGui::GetStyle().ItemInnerSpacing.x;
-                ImGui::SetNextItemWidth(-labelWidth - 1.0f);
-                const bool targetChanged = ImGui::SliderFloat(
-                    targetLabel, &fovDraft_.target, fov::kMin, fov::kTargetMax,
-                    "%.1f°", ImGuiSliderFlags_NoInput);
-                edit_fov_slider(targetChanged, fovDraft_.target);
-                if (fovDraft_.target >= 120.0f)
-                {
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, .65f, .3f, 1.0f));
-                    ImGui::TextWrapped("From 120 degrees, reduced depth precision may cause z-fighting. "
-                                       "Applying a 180-degree preset can break rendering.");
-                    ImGui::PopStyleColor();
-                }
-                ImGui::BeginDisabled((latest_.flags & FovReady) == 0);
-                if (ImGui::Button("Apply target")) {
-                    Edit edit{}; edit.action = Action::ApplyFov;
-                    edit.degrees = fovDraft_.target;
-                    send(edit);
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Restore initial")) {
-                    Edit edit{}; edit.action = Action::RestoreFov;
-                    send(edit);
-                }
-                ImGui::EndDisabled();
-
-                ImGui::SeparatorText("Presets");
-                for (int i = 0; i < 3; ++i) {
-                    ImGui::PushID(i);
-                    ImGui::SetNextItemWidth(150.0f);
-                    const bool presetChanged = ImGui::SliderFloat("##preset", &fovDraft_.presets[i],
-                                       fov::kMin, fov::kMax, "%.1f°",
-                                       ImGuiSliderFlags_NoInput);
-                    edit_fov_slider(presetChanged, fovDraft_.presets[i]);
-                    ImGui::SameLine();
-                    ImGui::BeginDisabled((latest_.flags & FovReady) == 0);
-                    if (ImGui::Button("Apply")) {
-                        Edit edit{}; edit.action = Action::ApplyFov;
-                        edit.degrees = fovDraft_.presets[i];
-                        send(edit);
-                    }
-                    ImGui::EndDisabled();
-                    ImGui::SameLine();
-                    ImGui::Text("Preset %d", i + 1);
-                    ImGui::PopID();
-                }
-                ImGui::SetNextItemWidth(150.0f);
-                const bool stepChanged = ImGui::SliderFloat(
-                    "Step", &fovDraft_.step, 0.01f, 10.0f, "%.2f°",
-                    ImGuiSliderFlags_NoInput);
-                if (stepChanged) fovDirty_ = true;
-                if (ImGui::IsItemDeactivatedAfterEdit()) {
-                    fovDirty_ = true;
-                    Edit edit{}; edit.action = Action::SetFov; edit.fov = fovDraft_;
-                    send(edit);
-                }
-                ImGui::EndDisabled();
-                if (!(latest_.flags & FovReady))
-                    ImGui::TextWrapped("Dynamic FOV is not active in this game.");
-                style::end_padded_tab_item();
-            }
-
-            if (style::begin_padded_tab_item("Crosshair")) {
-                bool live = reticleDraft_.liveEditing != 0;
-                ImGui::BeginDisabled(busy);
-                if (ImGui::Checkbox("Enable live editing", &live)) {
-                    reticleDraft_.liveEditing = live ? 1u : 0u;
-                    reticleDirty_ = true;
-                    Edit edit{}; edit.action = Action::SetReticle; edit.reticle = reticleDraft_;
-                    send(edit);
-                }
-                ImGui::EndDisabled();
-                ImGui::TextDisabled("Live editing: %s",
-                    (latest_.flags & ReticleLive) ? "active" : "inactive");
-                ImGui::TextDisabled("Armed installation: %s",
-                    (latest_.flags & ReticleArmedInstalled) ? "installed" : "not installed");
-                ImGui::TextDisabled("Texture installation: %s",
-                    (latest_.flags & ReticleTextureInstalled) ? "installed" : "not installed");
-                static const char* scaleNames[] = {"0.5x", "1x", "2x", "4x"};
-                const int runningScale = (std::clamp)(latest_.runningUnarmedScale + 1, 0, 3);
-                ImGui::TextDisabled("Unarmed scale while running: %s", scaleNames[runningScale]);
-
-                if (style::begin_padded_tab_bar("ReticleTargets")) {
-                    if (style::begin_padded_tab_item("Armed")) {
-                        bool armedEnabled = reticleDraft_.armed[0] != 0;
-                        ImGui::BeginDisabled(busy);
-                        if (ImGui::Checkbox("Customize Armed reticle", &armedEnabled)) {
-                            reticleDraft_.armed[0] = armedEnabled ? 1u : 0u;
-                            reticleDirty_ = true;
-                            Edit edit{}; edit.action = Action::SetReticle;
-                            edit.reticle = reticleDraft_;
-                            send(edit);
-                        }
-                        const auto spread = crosshair::render_spread_controls(reticleDraft_.spreadSpeed);
-                        if (spread.preview) {
-                            reticleDirty_ = true;
-                            if (latest_.flags & ReticleLive) {
-                                Edit edit{Action::PreviewReticle};
-                                edit.reticle = reticleDraft_;
-                                preview(edit);
-                            }
-                        }
-                        if (spread.commit) {
-                            reticleDirty_ = true;
-                            Edit edit{Action::SetReticle};
-                            edit.reticle = reticleDraft_;
-                            send(edit);
-                        }
-                        if (!(latest_.flags & ReticleLive))
-                            ImGui::TextWrapped("Spread response changes apply on the next launch.");
-                        crosshair::Appearance appearance =
-                            crosshair::decode_armed(reticleDraft_.armed);
-                        if (crosshair::render_appearance_controls(appearance, true)) {
-                            reticleDraft_.armed =
-                                crosshair::encode_armed(armedEnabled, appearance);
-                            reticleDirty_ = true;
-                            appearanceDirty_ = true;
-                            if ((latest_.flags & ReticleLive) && ImGui::IsAnyItemActive()) {
-                                Edit edit{Action::PreviewReticle};
-                                edit.reticle = reticleDraft_;
-                                preview(edit);
-                            }
-                        }
-                        if (appearanceDirty_ && !ImGui::IsAnyItemActive() && !busy) {
-                            Edit edit{}; edit.action = Action::SetReticle;
-                            edit.reticle = reticleDraft_;
-                            if (send(edit)) appearanceDirty_ = false;
-                        }
-                        ImGui::EndDisabled();
-                        style::end_padded_tab_item();
-                    }
-                    if (style::begin_padded_tab_item("Unarmed")) {
-                        bool useTexture = reticleDraft_.useTexture != 0;
-                        ImGui::BeginDisabled(busy);
-                        if (ImGui::Checkbox("Use exported DDS for next launch", &useTexture)) {
-                            reticleDraft_.useTexture = useTexture ? 1u : 0u;
-                            reticleDirty_ = true;
-                            Edit edit{}; edit.action = Action::SetReticle;
-                            edit.reticle = reticleDraft_;
-                            send(edit);
-                        }
-                        ImGui::TextWrapped("Unarmed uses one texture. Changes to the selected DDS apply on next launch.");
-                        static const char* scaleNames[] = {"0.5x", "1x", "2x", "4x"};
-                        int scale = reticleDraft_.scale + 1;
-                        if (ImGui::SliderInt("Unarmed scale", &scale, 0, 3,
-                                scaleNames[(std::clamp)(scale, 0, 3)],
-                                ImGuiSliderFlags_NoInput)) {
-                            reticleDraft_.scale = scale - 1;
-                            reticleDirty_ = true;
-                            if (latest_.flags & ReticleLive) {
-                                Edit edit{Action::PreviewReticle};
-                                edit.reticle = reticleDraft_;
-                                preview(edit);
-                            }
-                        }
-                        if (reticleDirty_ && ImGui::IsItemDeactivatedAfterEdit()) {
-                            Edit edit{}; edit.action = Action::SetReticle;
-                            edit.reticle = reticleDraft_;
-                            send(edit);
-                        }
-                        if (!(latest_.flags & ExportExists)) {
-                            if (ImGui::Button("Export DDS")) {
-                                Edit edit{}; edit.action = Action::ExportReticle;
-                                edit.argument = 0;
-                                send(edit);
-                            }
-                        } else if (!overwriteConfirm_) {
-                            if (ImGui::Button("Export DDS (file exists)..."))
-                                overwriteConfirm_ = true;
-                        } else {
-                            ImGui::TextWrapped("An exported DDS already exists. Replace it?");
-                            if (ImGui::Button("Confirm overwrite")) {
-                                Edit edit{}; edit.action = Action::ExportReticle;
-                                edit.argument = 1;
-                                send(edit);
-                                overwriteConfirm_ = false;
-                            }
-                            ImGui::SameLine();
-                            if (ImGui::Button("Cancel")) overwriteConfirm_ = false;
-                        }
-                        ImGui::EndDisabled();
-                        style::end_padded_tab_item();
-                    }
-                    style::end_padded_tab_bar();
-                }
-                style::end_padded_tab_item();
-            }
-
-            if (style::begin_padded_tab_item("Others")) {
-                bool autowalk = (latest_.flags & AutowalkEnabled) != 0;
-                ImGui::BeginDisabled(busy);
-                if (ImGui::Checkbox("Enable Autowalk", &autowalk)) {
-                    Edit edit{}; edit.action = Action::SetAutowalk;
-                    edit.argument = autowalk ? 1u : 0u;
-                    send(edit);
-                }
-                ImGui::EndDisabled();
-                ImGui::TextWrapped("Autowalk shortcuts are managed in the launcher settings.");
-                style::end_padded_tab_item();
-            }
-            style::end_padded_tab_bar();
+    constexpr float margin = 8.0f;
+    const ImVec2 maxSize(std::max(1.0f, display.x - 2.0f * margin),
+                         std::max(1.0f, display.y - 2.0f * margin));
+    const ImVec2 minSize(std::min(340.0f, maxSize.x), std::min(260.0f, maxSize.y));
+    const ImVec2 initialSize(std::min(500.0f, maxSize.x), std::min(422.0f, maxSize.y));
+    ImGui::SetNextWindowPos(ImVec2(display.x - margin - initialSize.x, margin), ImGuiCond_Once);
+    ImGui::SetNextWindowSize(initialSize, ImGuiCond_Once);
+    ImGui::SetNextWindowSizeConstraints(minSize, maxSize);
+    if (display.x != displayWidth_ || display.y != displayHeight_) {
+        if (const auto* window = ImGui::FindWindowByName(panelTitle)) {
+            const float width = std::clamp(window->SizeFull.x, minSize.x, maxSize.x);
+            const float height = std::clamp(window->SizeFull.y, minSize.y, maxSize.y);
+            const float right = std::max(margin, display.x - margin - width);
+            const float bottom = std::max(margin, display.y - margin - height);
+            const bool rightAligned = std::abs(window->Pos.x + window->SizeFull.x + margin - displayWidth_) < 2.0f;
+            ImGui::SetNextWindowPos(ImVec2(rightAligned ? right : std::clamp(window->Pos.x, margin, right),
+                                         std::clamp(window->Pos.y, margin, bottom)));
         }
-        ImGui::Separator();
-        if (pendingTicket_) ImGui::TextDisabled("Applying change...");
-        else if (observedAckWord_ && ackResult != Result::Ok)
-            ImGui::TextColored(ImVec4(1.0f, .55f, .35f, 1.0f), "%s", result_text(ackResult));
-        else if (observedAckWord_ && ackResult == Result::Ok)
-            ImGui::TextDisabled("%s", result_text(ackResult));
-        hotkeys::Binding closeBinding;
-        for (uint8_t key : status.hotkey) if (key) closeBinding.keys.push_back(key);
-        ImGui::TextDisabled("Esc or %s closes this panel",
-            closeBinding.keys.empty() ? "the overlay binding" :
-                                        hotkeys::describe(closeBinding).c_str());
+        displayWidth_ = display.x;
+        displayHeight_ = display.y;
+    }
+
+    bool open = true;
+    bool cameraActive = false;
+    if (ImGui::Begin(panelTitle, &open, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse |
+            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        const float footerHeight = 3.0f * ImGui::GetTextLineHeightWithSpacing() + 6.0f;
+        if (ImGui::BeginTabBar("Overlay tabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
+            draw_tab_page("Patches", footerHeight, [&] { draw_patches(busy); });
+            draw_tab_page("Crosshair", footerHeight, [&] { draw_crosshair(busy); });
+            draw_tab_page("FOV", footerHeight, [&] { draw_fov(busy); });
+            draw_tab_page("View", footerHeight, [&] { cameraActive = draw_view(busy); });
+            draw_tab_page("Others", footerHeight, [&] { draw_autowalk(busy); });
+            ImGui::EndTabBar();
+        }
+        const Result ackResult = static_cast<Result>(value(observedAckWord_));
+        const bool failed = ready && !pendingTicket_ && observedAckWord_ && ackResult != Result::Ok;
+        const char* message = !ready ? "Waiting for launcher input..."
+            : pendingTicket_ ? "Applying change..."
+            : observedAckWord_ ? result_text(ackResult, submittedAction_)
+            : "Settings save automatically.";
+        draw_footer(status.hotkey, message, failed, open);
     }
     ImGui::End();
+    if (!cameraActive && cameraDirty_ && !pendingTicket_) {
+        cameraDirty_ = false;
+        preview(Edit{Action::CancelViewPreview});
+    }
     requests_ = nullptr;
     return !open;
 }

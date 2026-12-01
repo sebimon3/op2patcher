@@ -198,6 +198,11 @@ bool Payload::start_overlay(HANDLE child, const overlay::InitRequest& request, s
                           request.slots.data(), request.slots.size(), error, true);
 }
 
+bool Payload::start_third_person(HANDLE child, const thirdperson::InitRequest& request, std::string& error) const {
+    return start_verified(child, &request, sizeof(request), thirdperson::initialized,
+                          request.slots.data(), request.slots.size(), error, true);
+}
+
 bool Payload::start(HANDLE child, const crosshairarmed::InitRequest& request, std::string& error,
                     const crosshair::TexturePixels* texture) const {
     if (static_cast<bool>(request.unarmedSlot) != (texture != nullptr)) {

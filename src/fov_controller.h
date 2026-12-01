@@ -28,6 +28,7 @@ public:
     bool restore();
     bool attached() const { return process_ != nullptr; }
     bool ready() const { return ready_; }
+    bool pending() const { return attached() && !ready_ && !disabled_; }
     bool foreground() const { return foreground_; }
     bool has_value() const { return hasValue_; }
     float value() const { return value_; }

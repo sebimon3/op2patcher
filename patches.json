@@ -57,5 +57,11 @@
     "name": "Use Windows keyboard layout",
     "description": "Prevents game-driven layout switching and uses the active Windows layout for console/save-name text. Text fields show OS instead of the game's EN/RU/UK selector. Gameplay bindings are unchanged. Applies next launch; supported stock build only.",
     "type": "keyboard_layout"
+  },
+  {
+    "id": "better_third_person",
+    "name": "Better third person",
+    "description": "Closer over-the-shoulder camera with wall clearance. Aiming uses the weapon's native first-person sights and returns to chase view afterward. Freelook is unchanged. Applies next launch; supported stock build only.",
+    "type": "third_person"
   }
 ]

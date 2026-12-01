@@ -2,11 +2,11 @@
 
 #include "fov_settings.h"
 #include "crosshair_live.h"
+#include "settings_channel.h"
+#include "third_person_settings.h"
 
 #include <atomic>
 #include <cstdint>
-#include <cstring>
-#include <type_traits>
 
 namespace overlay {
 
@@ -26,16 +26,19 @@ enum Flag : uint32_t {
     FovReady                = 1u << 0,
     InputReady              = 1u << 1,
     ReticleLive             = 1u << 2,
-    ReticleArmedInstalled   = 1u << 3,
     ReticleTextureInstalled = 1u << 4,
     AutowalkEnabled         = 1u << 5,
     ExportExists           = 1u << 6,
+    FovStarting            = 1u << 7,
+    FovFailed              = 1u << 8,
+    ViewLive               = 1u << 9,
 };
 
 enum Patch : uint32_t {
     FocusPause = 1u,
     CursorClip = 2u,
     WindowsLayout = 4u,
+    BetterThirdPerson = 8u,
 };
 
 struct FovOptions {
@@ -45,7 +48,7 @@ struct FovOptions {
 };
 
 struct ReticleOptions {
-    uint32_t liveEditing = 0, useTexture = 0;
+    uint32_t useTexture = 0;
     int32_t scale = 0;
     crosshair::ArmedWords armed{};
     float spreadSpeed = 0.0f;
@@ -57,11 +60,12 @@ struct View {
     FovOptions fov;
     ReticleOptions reticle;
     int32_t runningUnarmedScale = 0;
+    thirdperson::Settings camera;
 };
 
 enum class Action : uint32_t {
     None, SetPatch, SetFov, ApplyFov, RestoreFov, SetReticle, ExportReticle, SetAutowalk,
-    PreviewFov, PreviewReticle,
+    PreviewFov, PreviewReticle, SetView, PreviewView, CancelViewPreview,
 };
 
 enum class Result : uint32_t { Ok, Invalid, FovUnavailable, SaveFailed, ExportFailed };
@@ -72,40 +76,10 @@ struct Edit {
     float degrees = 0;
     FovOptions fov;
     ReticleOptions reticle;
+    thirdperson::Settings camera;
 };
 
-// One writer per page. Readers never block or observe mixed settings, even if
-// the other process exits while publishing. Atomic reads can use read-only views.
-template<class T>
-class Channel {
-    static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % sizeof(uint32_t) == 0);
-    using Words = std::array<uint32_t, sizeof(T) / sizeof(uint32_t)>;
-public:
-    uint32_t publish(const T& value) noexcept {
-        Words words{};
-        std::memcpy(words.data(), &value, sizeof(value));
-        const uint32_t current = sequence_.load();
-        const uint32_t next = current == 0xfffffffeu ? 2 : current + 2;
-        sequence_.store(current + 1);
-        for (size_t i = 0; i < words.size(); ++i) words_[i].store(words[i]);
-        sequence_.store(next);
-        return next;
-    }
-
-    bool read(T& value, uint32_t& ticket) const noexcept {
-        const auto before = sequence_.load();
-        if (!before || (before & 1u)) return false;
-        Words words{};
-        for (size_t i = 0; i < words.size(); ++i) words[i] = words_[i].load();
-        if (before != sequence_.load()) return false;
-        std::memcpy(&value, words.data(), sizeof(value));
-        ticket = before;
-        return true;
-    }
-private:
-    std::atomic<uint32_t> sequence_{0};
-    std::array<std::atomic<uint32_t>, std::tuple_size_v<Words>> words_{};
-};
+using ipc::Channel;
 
 struct Status {
     const Hotkey hotkey{};
@@ -124,7 +98,7 @@ struct Requests {
 
 static_assert(sizeof(std::atomic<uint64_t>) == 8 && std::atomic<uint64_t>::is_always_lock_free);
 static_assert(sizeof(std::atomic<uint32_t>) == 4 && std::atomic<uint32_t>::is_always_lock_free);
-static_assert(sizeof(View) == 140 && sizeof(Edit) == 124);
+static_assert(sizeof(View) == 152 && sizeof(Edit) == 136);
 
 inline constexpr uint64_t hostTimeout = 1500;
 inline constexpr uint64_t inputTimeout = 500;
