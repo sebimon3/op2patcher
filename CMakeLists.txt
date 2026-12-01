@@ -25,12 +25,12 @@ set_target_properties(op2_armed_reticle PROPERTIES OUTPUT_NAME op2launcher)
 target_include_directories(op2_armed_reticle PRIVATE ${imgui})
 target_link_libraries(op2_armed_reticle PRIVATE user32 imm32)
 
-add_custom_target(pin_reticle
+add_custom_target(generate_launcher_payload_hash
     COMMAND ${CMAKE_COMMAND} "-DPAYLOAD=$<TARGET_FILE:op2_armed_reticle>"
         "-DHEADER=$<TARGET_FILE_DIR:op2_armed_reticle>/fallback_payload_hash.h"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/pin_reticle.cmake"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_launcher_payload_hash.cmake"
     VERBATIM)
-add_dependencies(pin_reticle op2_armed_reticle)
+add_dependencies(generate_launcher_payload_hash op2_armed_reticle)
 
 add_executable(op2_launcher WIN32
     src/launcher.rc
@@ -41,7 +41,7 @@ add_executable(op2_launcher WIN32
     src/crosshair_live_session.cpp src/overlay_session.cpp src/renderer_image.cpp ${crosshair_common}
     ${imgui}/imgui.cpp ${imgui}/imgui_draw.cpp ${imgui}/imgui_tables.cpp ${imgui}/imgui_widgets.cpp
     ${imgui}/backends/imgui_impl_win32.cpp ${imgui}/backends/imgui_impl_dx9.cpp)
-add_dependencies(op2_launcher pin_reticle)
+add_dependencies(op2_launcher generate_launcher_payload_hash)
 target_include_directories(op2_launcher PRIVATE ${imgui} "$<TARGET_FILE_DIR:op2_armed_reticle>")
 target_compile_definitions(op2_launcher PRIVATE IMGUI_IMPL_WIN32_DISABLE_GAMEPAD)
 target_link_libraries(op2_launcher PRIVATE d3d9 dwmapi user32 gdi32 comctl32 ole32 advapi32 bcrypt psapi)

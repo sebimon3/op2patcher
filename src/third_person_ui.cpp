@@ -14,7 +14,8 @@ ViewEdit render_view_controls(Settings& settings, bool& enabled, bool available,
     edit.commit = ImGui::Checkbox("Enable Better third person", &enabled);
     ImGui::EndDisabled();
     ImGui::SameLine();
-    style::help_marker("Enable this before starting the game. Camera adjustments are live while it is active.");
+    style::help_marker("Enable this before starting the game. Camera adjustments are live while it is active. "
+                       "Hip fire and Use follow the crosshair in third person.");
     ImGui::TextWrapped("%s", live ? "X/Y preview in third person. Timing applies to the next camera move."
                                    : "Camera adjustments are live when Better third person is active.");
 

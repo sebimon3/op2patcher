@@ -70,24 +70,13 @@ bool replace_code(HANDLE process, uint64_t gameBase, uint64_t site, const uint8_
     return published && restored && FlushInstructionCache(process, destination, size);
 }
 
-template<size_t Size>
-bool install_code(HANDLE process, uint64_t gameBase, uint32_t siteRva,
-                  const std::array<uint8_t,Size>& preimage, const uint8_t* code, size_t codeSize,
-                  size_t slotOffset, uint64_t& slot, std::string& error) {
-    static_assert(Size >= 5);
-    const uint64_t site = gameBase + siteRva;
-    if (!read_matches(process, site, preimage.data(), preimage.size())) {
-        error = "Crosshair: renderer site does not match its verified instruction.";
-        return false;
-    }
-
+uint64_t prepare_relay(HANDLE process, uint64_t callNext, const uint8_t* code, size_t codeSize,
+                       size_t slotOffset, std::string& error) {
     const size_t allocationSize = slotOffset ? slotOffset + sizeof(uint64_t) : codeSize;
-    const unsigned callOffset = slotOffset ? Size - 5 : 0;
-    const auto callNext = site + callOffset + 5;
     void* allocation = patchmemory::allocate_near_code(process, allocationSize, callNext, callNext);
     if (!allocation) {
         error = "Crosshair: no code page is available near the verified DLL.";
-        return false;
+        return 0;
     }
     const auto address = reinterpret_cast<uint64_t>(allocation);
     const auto displacement = static_cast<int64_t>(address) - static_cast<int64_t>(callNext);
@@ -102,7 +91,7 @@ bool install_code(HANDLE process, uint64_t gameBase, uint32_t siteRva,
         codePage.Protect != PAGE_EXECUTE_READ || !FlushInstructionCache(process, allocation, codeSize)) {
         VirtualFreeEx(process, allocation, 0, MEM_RELEASE); // no image instruction references it yet
         error = "Crosshair: cannot prepare and verify the executable renderer adapter.";
-        return false;
+        return 0;
     }
     if (slotOffset) {
         const uint64_t zero = 0;
@@ -113,14 +102,32 @@ bool install_code(HANDLE process, uint64_t gameBase, uint32_t siteRva,
             !read_matches(process, address + slotOffset, &zero, sizeof(zero))) {
             VirtualFreeEx(process, allocation, 0, MEM_RELEASE);
             error = "Crosshair: cannot verify the initially inactive renderer relay.";
-            return false;
+            return 0;
         }
     }
+    return address;
+}
+
+template<size_t Size>
+bool install_code(HANDLE process, uint64_t gameBase, uint32_t siteRva,
+                  const std::array<uint8_t,Size>& preimage, const uint8_t* code, size_t codeSize,
+                  size_t slotOffset, uint64_t& slot, std::string& error) {
+    static_assert(Size >= 5);
+    const uint64_t site = gameBase + siteRva;
+    if (!read_matches(process, site, preimage.data(), preimage.size())) {
+        error = "Crosshair: renderer site does not match its verified instruction.";
+        return false;
+    }
+
+    const unsigned callOffset = slotOffset ? Size - 5 : 0;
+    const auto callNext = site + callOffset + 5;
+    const auto address = prepare_relay(process, callNext, code, codeSize, slotOffset, error);
+    if (!address) return false;
 
     std::array<uint8_t,Size> patch{};
     patch.fill(0x90);
     patch[callOffset] = 0xe8;
-    const auto relative = static_cast<int32_t>(displacement);
+    const auto relative = static_cast<int32_t>(static_cast<int64_t>(address) - static_cast<int64_t>(callNext));
     std::memcpy(patch.data() + callOffset + 1, &relative, sizeof(relative));
     if (!replace_code(process, gameBase, site, preimage.data(), patch.data(), patch.size())) {
         // A partial write may already reference the leaf. The loader callback
@@ -214,20 +221,61 @@ auto stock_call(uint32_t site, uint32_t target) {
     std::memcpy(call.data() + 1, &displacement, sizeof(displacement));
     return call;
 }
+
+bool install_fire_params(HANDLE process, uint64_t base, unsigned page, uint64_t& slot, std::string& error) {
+    const auto site = base + fireParamsEntry;
+    const auto native = base + fireParamsRva;
+    const auto relay = direct_relay(page, native);
+    const auto address = prepare_relay(process, site, relay.data(), relay.size(), page, error);
+    if (!address) return false;
+
+    auto* entry = reinterpret_cast<void*>(site);
+    DWORD previous = 0;
+    if (!VirtualProtectEx(process, entry, sizeof(address), PAGE_READWRITE, &previous)) {
+        error = "Better third person: cannot open the verified fire-parameter table entry.";
+        return false;
+    }
+    const bool writable = previous == PAGE_READONLY &&
+        (has_image_protection(process, base, site, sizeof(address), PAGE_READWRITE) ||
+         has_image_protection(process, base, site, sizeof(address), PAGE_WRITECOPY));
+    const bool published = writable && read_matches(process, site, &native, sizeof(native)) &&
+        write_verified(process, site, &address, sizeof(address));
+    DWORD ignored = 0;
+    const bool restored = VirtualProtectEx(process, entry, sizeof(address), previous, &ignored) &&
+        has_image_protection(process, base, site, sizeof(address), PAGE_READONLY);
+    if (!published || !restored) {
+        error = "Better third person: cannot publish the fire-parameter relay with read-only table protection.";
+        return false;
+    }
+    slot = address + page;
+    return true;
+}
 } // namespace
 
 bool install(HANDLE process, HANDLE file, uint64_t base, Slots& slots, std::string& error) {
     constexpr uint32_t cameraSite = 0x828cb5, fovSite = 0x7f848f, viewSite = 0x828f5a;
+    constexpr uint32_t hudRaySite = 0xb629d3, scheduledHitSite = 0x800ff9;
+    constexpr uint32_t useHitSite = 0x82c24d, actorUseSite = 0x82e3c9;
     constexpr std::array<uint32_t, 3> selectionSites{0x82e0c2, 0x82e0e2, 0x82e102};
     // Match surrounding argument setup as well as native sites. The FOV
     // patch's near-plane site is outside these spans.
     struct Span { uint32_t start, size; };
-    constexpr Span spans[]{{0x828c9d, 0x39}, {0x7f8487, 0x37}, {0x82e0af, 0x58}, {0x828f17, 0x49}};
+    constexpr Span spans[]{
+        {0x828c9d, 0x39}, {0x7f8487, 0x37}, {0x82e0af, 0x58}, {0x828f17, 0x49},
+        {0xb627e0, 0x28b}, {0xb62a70, 0x140}, {hudHitRva, 0x12}, {fireParamsRva, 0x261},
+        {0x800fe2, 0x61}, {0x82c236, 0x3c}, {0x82e3b8, 0x1b}
+    };
     for (const auto& span : spans) {
         if (!verify_renderer(process, file, base, span.start, span.start - 0xc00, span.size)) {
-            error = "Better third person: native camera call context differs from the verified game.";
+            error = "Better third person: native camera or targeting code differs from the verified game.";
             return false;
         }
+    }
+    const uint64_t stockFireParams = base + fireParamsRva;
+    if (!has_image_protection(process, base, base + fireParamsEntry, sizeof(stockFireParams), PAGE_READONLY) ||
+        !read_matches(process, base + fireParamsEntry, &stockFireParams, sizeof(stockFireParams))) {
+        error = "Better third person: native fire-parameter table entry differs from the verified game.";
+        return false;
     }
 
     SYSTEM_INFO system{};
@@ -257,7 +305,35 @@ bool install(HANDLE process, HANDLE file, uint64_t base, Slots& slots, std::stri
                      direct_relay(page, base + setCameraRva))) return false;
     }
     constexpr std::array<uint8_t, 6> viewCall{0xff,0x15,0x10,0xf1,0x35,0};
-    return publish(ViewUpdate, viewSite, viewCall, imported_relay(page, base + managerUpdateImport));
+    constexpr std::array<uint8_t, 6> queryCall{0xff,0x15,0x97,0x59,0x02,0};
+    // Load the actor alongside the original HUD argument. The scheduled
+    // callback's native receiver is the subobject at actor+0x58.
+    const auto publishHit = [&](Slot slot, uint32_t call, const std::array<uint8_t, 8>& loadHud,
+                                const std::array<uint8_t, 8>& loadActor, bool scheduled) {
+        constexpr std::array<uint8_t, 4> adjust{0x48,0x83,0xea,0x58}; // sub rdx,58h
+        const auto prefix = loadHud.size() + loadActor.size() + (scheduled ? adjust.size() : 0);
+        std::vector<uint8_t> relay(loadHud.begin(), loadHud.end());
+        // The relay runs after CALL has pushed its return address. Both
+        // verified HUD displacements fit the low byte after adding eight.
+        relay[4] += sizeof(uint64_t);
+        relay.insert(relay.end(), loadActor.begin(), loadActor.end());
+        if (scheduled) relay.insert(relay.end(), adjust.begin(), adjust.end());
+        const auto dispatch = direct_relay(page - static_cast<unsigned>(prefix), base + hudHitRva);
+        relay.insert(relay.end(), dispatch.begin(), dispatch.end());
+        std::array<uint8_t, 13> original{};
+        std::copy(loadHud.begin(), loadHud.end(), original.begin());
+        const auto expected = stock_call(call, hudHitRva);
+        std::copy(expected.begin(), expected.end(), original.begin() + loadHud.size());
+        return publish(slot, call - static_cast<uint32_t>(loadHud.size()), original, relay);
+    };
+    return publish(ViewUpdate, viewSite, viewCall, imported_relay(page, base + managerUpdateImport)) &&
+        publish(HudRayQuery, hudRaySite, queryCall, imported_relay(page, base + hudRayQueryImport)) &&
+        publishHit(ScheduledHit, scheduledHitSite, {0x48,0x8b,0x8c,0x24,0xc8,0x03,0,0},
+            {0x48,0x8b,0x94,0x24,0xa8,0x04,0,0}, true) &&
+        publishHit(UseHit, useHitSite, {0x48,0x8b,0x8c,0x24,0x68,0x01,0,0},
+            {0x48,0x8b,0x94,0x24,0x08,0x82,0,0}, false) &&
+        publish(ActorUse, actorUseSite, stock_call(actorUseSite, actorUseRva), direct_relay(page, base + actorUseRva)) &&
+        install_fire_params(process, base, page, slots[FireParams], error);
 }
 } // namespace thirdperson
 
