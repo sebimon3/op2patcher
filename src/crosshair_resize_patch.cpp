@@ -9,6 +9,7 @@
 #include "head_bob.h"
 #include "near_code_allocation.h"
 #include "overlay_install.h"
+#include "source_movement.h"
 #include "third_person_install.h"
 
 #include <array>
@@ -216,7 +217,6 @@ bool install(HANDLE child, HANDLE verifiedEngine, uint64_t engine, Slots& slots,
 }
 } // namespace overlay
 
-namespace thirdperson {
 namespace {
 auto direct_relay(unsigned page, uint64_t fallback) {
     std::array<uint8_t, 25> code{
@@ -279,7 +279,93 @@ auto stock_call(uint32_t site, uint32_t target) {
     std::memcpy(call.data() + 1, &displacement, sizeof(displacement));
     return call;
 }
+} // namespace
 
+namespace sourcemovement {
+bool install(HANDLE child, HANDLE file, uint64_t game, uint32_t features, Slots& slots, std::string& error) {
+    constexpr uint32_t tune = 0xa034a0, airSite = 0xa042e2;
+    constexpr uint32_t gateSite = 0x80a888, queueSite = 0x9f5bd8, takeoffSite = 0xa04132;
+    constexpr uint32_t earlyForceSite = 0xa04e03, reverseForceSite = 0xa04eea;
+    slots.fill(0);
+    const auto verify = [&](uint32_t rva, uint32_t length) {
+        return verify_renderer(child, file, game, rva, rva - 0xc00, length);
+    };
+    if (!valid_features(features) || !verify(tune, 0x1a78) || !verify(applyAccelerationRva, 0x19a9) ||
+        ((features & BunnyHopping) && (!verify(0x80a86c, 0x1e0) || !verify(canJumpRva, 0x1cf) ||
+                                       !verify(0x9f58e0, 0x73a) || !verify(actorJumpRva, 0x304)))) {
+        error = "Source movement: native movement instructions differ from the verified DLL.";
+        return false;
+    }
+    if ((features & BunnyHopping) && (!verify(meshQueryRva, 0xe89) || !verify(meshTestRva, 0xfe4))) {
+        error = "Source movement: native mesh probe instructions differ from the verified DLL.";
+        return false;
+    }
+    if ((features & BunnyHopping) &&
+        (!verify(0x9e5e70, 0x71) || !verify(staticContactsRva, 0xd02) ||
+         !verify(collideSphereRva, 0x2b46) || !verify(sphereContactRva, 0x837) ||
+         !verify(sortedSphereContactRva, 0x315) || !verify(initContactRva, 0x1122) ||
+         !verify(0x9eb750, 0x4e0) || !verify(0x9eddf0, 0x1a0) ||
+         !verify(0xa490f0, 0x58b) || !verify(0x4e78d0, 0x12))) {
+        error = "Source movement: native support contact instructions differ from the verified DLL.";
+        return false;
+    }
+    // ValidateWalkOn and the world caller that supplies PhTune's fixed step.
+    if ((features & BunnyHopping) && (!verify(0xa068d0, 0xab) || !verify(0x9e4bd0, 0x84f))) {
+        error = "Source movement: native step-up or fixed-step caller differs from the verified DLL.";
+        return false;
+    }
+
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto page = system.dwPageSize;
+    const auto publish = [&](Slot slot, uint32_t site, const auto& stock, const auto& relay) {
+        if (install_code(child, game, site, stock, relay.data(), relay.size(), page, slots[slot], error))
+            return true;
+        error = "Source movement: native relay publication failed (" + error + ")";
+        return false;
+    };
+    if (uses_slot(features, AirForce)) {
+        // PhTune homes its float step argument at [rsp+268h]; the same
+        // address is [rsp+270h] in the stack-neutral call relay.
+        constexpr std::array<uint8_t, 9> loadStep{0xf3, 0x0f, 0x10, 0x8c, 0x24, 0x70, 0x02, 0, 0};
+        auto code = std::vector<uint8_t>(loadStep.begin(), loadStep.end());
+        const auto dispatch = direct_relay(page - static_cast<unsigned>(code.size()), game + applyAccelerationRva);
+        code.insert(code.end(), dispatch.begin(), dispatch.end());
+        if (!publish(AirForce, airSite, stock_call(airSite, applyAccelerationRva), code)) return false;
+    }
+
+    if (!(features & BunnyHopping)) return true;
+    const auto meshRelay = direct_relay(page, game + meshTestRva);
+#ifdef OP2_SOURCE_HOP_DIAGNOSTICS
+    if (!publish(MeshClearance, meshClearanceSite, stock_call(meshClearanceSite, meshTestRva), meshRelay)) return false;
+#endif
+    if (!publish(MeshStep, meshStepSite, stock_call(meshStepSite, meshTestRva), meshRelay)) return false;
+    const auto publishContact = [&](Slot slot, uint32_t site, uint32_t native) {
+        return publish(slot, site, stock_call(site, native), direct_relay(page, game + native));
+    };
+    if (!publishContact(StaticContacts, staticContactsSite, staticContactsRva) ||
+        !publishContact(SphereContact, sphereContactSite, sphereContactRva) ||
+        !publishContact(SortedSphereContact, sortedSphereContactSite, sortedSphereContactRva) ||
+        !publishContact(SortedSphereRetry, sortedSphereRetrySite, sortedSphereContactRva) ||
+        !publishContact(CharacterContact, characterContactSite, initContactRva) ||
+        !publishContact(SimpleContact, simpleContactSite, initContactRva)) return false;
+    constexpr std::array<uint8_t, 6> virtualJump{0xff, 0x90, 0xb0, 0x01, 0, 0};
+    const auto imported = [&](Slot slot, uint32_t site, uint32_t target) {
+        std::array<uint8_t, 6> stock{0xff, 0x15};
+        const auto displacement = static_cast<int32_t>(target) - static_cast<int32_t>(site + stock.size());
+        std::memcpy(stock.data() + 2, &displacement, sizeof(displacement));
+        return publish(slot, site, stock, imported_relay(page, game + target));
+    };
+    return publish(JumpGate, gateSite, stock_call(gateSite, canJumpRva), direct_relay(page, game + canJumpRva)) &&
+        publish(QueueJump, queueSite, virtualJump, crosshairfallback::relay_code(page, 0x1b0)) &&
+        imported(Takeoff, takeoffSite, setVelocityImport) &&
+        imported(EarlyForce, earlyForceSite, addForceImport) &&
+        imported(ReverseForce, reverseForceSite, addForceImport);
+}
+} // namespace sourcemovement
+
+namespace thirdperson {
+namespace {
 bool install_fire_params(HANDLE process, uint64_t base, unsigned page, uint64_t& slot, std::string& error) {
     const auto site = base + fireParamsEntry;
     const auto native = base + fireParamsRva;

@@ -207,6 +207,20 @@ bool Payload::start_head_bob(HANDLE child, const headbob::InitRequest& request, 
     return start_verified(child, &request, sizeof(request), headbob::initialized, &request.slot, 1, error);
 }
 
+bool Payload::start_source_movement(HANDLE child, const sourcemovement::InitRequest& request,
+                                    std::string& error) const {
+    if (!sourcemovement::valid_features(request.features)) {
+        set_error(error, "invalid Source movement feature selection.");
+        return false;
+    }
+    sourcemovement::Slots selected{};
+    size_t count = 0;
+    for (unsigned i = 0; i < request.slots.size(); ++i)
+        if (sourcemovement::uses_slot(request.features, i)) selected[count++] = request.slots[i];
+    return start_verified(child, &request, sizeof(request), sourcemovement::initialized,
+                          selected.data(), count, error, true);
+}
+
 bool Payload::start(HANDLE child, const crosshairarmed::InitRequest& request, std::string& error,
                     const crosshair::TexturePixels* texture) const {
     if (static_cast<bool>(request.unarmedSlot) != (texture != nullptr)) {

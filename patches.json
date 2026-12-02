@@ -65,6 +65,24 @@
     "type": "zero_head_bob"
   },
   {
+    "id": "source_air_strafing",
+    "name": "Source air strafing (experimental)",
+    "description": "Replaces clear-air steering with Source-style air acceleration. Turn with A/D in midair to build speed. Applies next launch in the supported single-player game.",
+    "type": "source_air_strafing"
+  },
+  {
+    "id": "source_bunny_hopping",
+    "name": "Source bunny hopping (experimental)",
+    "description": "Lets you jump again on an eligible landing without the stock cooldown. Takeoff carries current horizontal velocity instead of adding the stock jump kick. Gear, stamina, hard landings, and the stock jump height still apply. Applies next launch.",
+    "type": "source_bunny_hopping"
+  },
+  {
+    "id": "source_hold_to_hop",
+    "name": "Source hold-to-hop",
+    "description": "With Source bunny hopping enabled, hold the game's bound jump control to repeat jumps on eligible landings. Leave off to time each jump yourself. Applies next launch.",
+    "type": "source_hold_to_hop"
+  },
+  {
     "id": "better_third_person",
     "name": "Better third person",
     "description": "Closer over-the-shoulder camera with wall clearance. Aiming uses the weapon's native first-person sights and returns to chase view afterward. Freelook is unchanged. Applies next launch; supported stock build only.",

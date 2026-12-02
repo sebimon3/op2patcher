@@ -4,6 +4,7 @@
 #include "crosshair_live.h"
 #include "settings_channel.h"
 #include "third_person_settings.h"
+#include "source_movement_math.h"
 
 #include <atomic>
 #include <cstdint>
@@ -40,6 +41,9 @@ enum Patch : uint32_t {
     WindowsLayout = 4u,
     BetterThirdPerson = 8u,
     ZeroHeadBob = 16u,
+    SourceAirStrafing = 32u,
+    SourceBunnyHopping = 64u,
+    SourceHoldToHop = 128u,
 };
 
 struct FovOptions {
@@ -62,11 +66,12 @@ struct View {
     ReticleOptions reticle;
     int32_t runningUnarmedScale = 0;
     thirdperson::Settings camera;
+    float airAcceleration = sourcemovement::airAcceleration;
 };
 
 enum class Action : uint32_t {
     None, SetPatch, SetFov, ApplyFov, RestoreFov, SetReticle, ExportReticle, SetAutowalk,
-    PreviewFov, PreviewReticle, SetView, PreviewView, CancelViewPreview,
+    PreviewFov, PreviewReticle, SetView, PreviewView, CancelViewPreview, SetAirAcceleration,
 };
 
 enum class Result : uint32_t { Ok, Invalid, FovUnavailable, SaveFailed, ExportFailed };
@@ -99,7 +104,7 @@ struct Requests {
 
 static_assert(sizeof(std::atomic<uint64_t>) == 8 && std::atomic<uint64_t>::is_always_lock_free);
 static_assert(sizeof(std::atomic<uint32_t>) == 4 && std::atomic<uint32_t>::is_always_lock_free);
-static_assert(sizeof(View) == 152 && sizeof(Edit) == 136);
+static_assert(sizeof(View) == 156 && sizeof(Edit) == 136);
 
 inline constexpr uint64_t hostTimeout = 1500;
 inline constexpr uint64_t inputTimeout = 500;

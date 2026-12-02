@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -30,6 +31,8 @@
 #include "crosshair_geometry.h"
 #include "crosshair_appearance_ui.h"
 #include "head_bob.h"
+#include "source_movement.h"
+#include "source_movement_math.h"
 #include "overlay_session.h"
 #include "third_person_config.h"
 #include "third_person_live_session.h"
@@ -75,6 +78,7 @@ static autowalk::Controller g_autowalk;
 
 static fov::Settings g_fovOpts;
 static autowalk::Settings g_autowalkOpts;
+static float g_sourceAirAcceleration = sourcemovement::airAcceleration;
 static crosshair::Settings g_crosshairOpts;
 static thirdperson::Settings g_viewSettings;
 static thirdperson::LiveSession g_viewLive;
@@ -186,8 +190,26 @@ static uint32_t overlay_patch(const std::string& id) {
     if (id == "cursor_clip") return overlay::CursorClip;
     if (id == "windows_keyboard_layout") return overlay::WindowsLayout;
     if (id == headbob::patchId) return overlay::ZeroHeadBob;
+    if (id == sourcemovement::patchId) return overlay::SourceAirStrafing;
+    if (id == sourcemovement::hopPatchId) return overlay::SourceBunnyHopping;
+    if (id == sourcemovement::holdPatchId) return overlay::SourceHoldToHop;
     if (id == thirdperson::patchId) return overlay::BetterThirdPerson;
     return 0;
+}
+
+static constexpr uint32_t sourceMovementPatches =
+    overlay::SourceAirStrafing | overlay::SourceBunnyHopping | overlay::SourceHoldToHop;
+
+static size_t overlay_patch_index(uint32_t bit) {
+    for (size_t i = 0; i < g_app.definitions.size(); ++i) {
+        if (overlay_patch(g_app.definitions[i].str("id")) == bit) return i;
+    }
+    return g_app.enabled.size();
+}
+
+static bool patch_enabled(uint32_t bit) {
+    const auto index = overlay_patch_index(bit);
+    return index < g_app.enabled.size() && g_app.enabled[index];
 }
 
 static void load_definitions() {
@@ -283,6 +305,7 @@ static void load_autowalk_config(const JsonValue* value) {
 }
 
 static void load_config() {
+    g_sourceAirAcceleration = sourcemovement::airAcceleration;
     std::string text = read_file(join_path(app_dir(), "config.json"));
     JsonValue root;
     std::string err;
@@ -327,6 +350,12 @@ static void load_config() {
     crosshair::load_settings_from_document(&root, g_crosshairOpts, g_crosshairWarning);
     load_overlay_binding(root);
     g_viewSettings = thirdperson::load_settings(root.find("view"));
+    if (const auto* movement = root.find("movement")) {
+        const auto* acceleration = movement->find("airAcceleration");
+        if (acceleration && acceleration->type == JsonValue::Number &&
+            sourcemovement::valid_air_acceleration(acceleration->number))
+            g_sourceAirAcceleration = static_cast<float>(acceleration->number);
+    }
 }
 
 static bool save_config() {
@@ -346,6 +375,11 @@ static bool save_config() {
     out += "  \"autowalk\": " + autowalk::settings_json(g_autowalkOpts) + ",\n";
     out += "  \"fov\": " + fov::settings_json(g_fovOpts) + ",\n";
     out += "  \"view\": " + thirdperson::settings_json(g_viewSettings) + ",\n";
+    char acceleration[32];
+    const auto formatted = std::to_chars(acceleration, acceleration + sizeof(acceleration), g_sourceAirAcceleration);
+    out += "  \"movement\": {\"airAcceleration\": ";
+    out.append(acceleration, formatted.ptr);
+    out += "},\n";
     out += "  \"overlayBinding\": [";
     for (size_t i = 0; i < g_overlayHotkey.keys.size(); ++i) {
         if (i) out += ", ";
@@ -370,6 +404,33 @@ static bool save_config() {
         return true;
     DeleteFileA(temporary);
     return false;
+}
+
+static overlay::Result commit_patch_selection(size_t index, bool enabled) {
+    using overlay::Result;
+    if (index >= g_app.enabled.size()) return Result::Invalid;
+    if (enabled && overlay_patch(g_app.definitions[index].str("id")) == overlay::SourceHoldToHop &&
+        !patch_enabled(overlay::SourceBunnyHopping))
+        return Result::Invalid;
+    const bool previous = g_app.enabled[index];
+    if (previous == enabled) return Result::Ok;
+    g_app.enabled[index] = enabled;
+    if (save_config()) return Result::Ok;
+    g_app.enabled[index] = previous;
+    return Result::SaveFailed;
+}
+
+static overlay::Result commit_air_acceleration(float acceleration) {
+    using overlay::Result;
+    if (overlay_patch_index(overlay::SourceAirStrafing) >= g_app.enabled.size() ||
+        !sourcemovement::valid_air_acceleration(acceleration))
+        return Result::Invalid;
+    const float previous = g_sourceAirAcceleration;
+    if (previous == acceleration) return Result::Ok;
+    g_sourceAirAcceleration = acceleration;
+    if (save_config()) return Result::Ok;
+    g_sourceAirAcceleration = previous;
+    return Result::SaveFailed;
 }
 
 static size_t view_patch_index() {
@@ -793,13 +854,13 @@ static void render_fov_tab() {
     }
 }
 
-static void render_autowalk_tab() {
+static void render_autowalk_controls() {
     ImGui::SeparatorText("Autowalk");
     if (ImGui::Checkbox("Enable Autowalk", &g_autowalkOpts.enabled)) save_config();
     ImGui::SameLine();
     style::help_marker("Autowalk stops when the game loses focus, is paused, or enters a menu or text input. "
                         "Forward and backward cancel it; strafing does not. Keep the launcher open.");
-    text_disabled_wrapped("Use the toggle below to start or stop walking in-game.");
+    text_disabled_wrapped("Applies to the current game. Use the toggle below to start or stop walking.");
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Toggle hotkey");
     ImGui::SameLine(120);
@@ -807,6 +868,110 @@ static void render_autowalk_tab() {
 
     if (!g_autowalkWarning.empty()) text_colored_wrapped(TEXT_WARNING, g_autowalkWarning.c_str());
 
+    ImGui::Spacing();
+    ImGui::SeparatorText("Autowalk session");
+    text_disabled_wrapped(g_autowalk.status().c_str());
+    if (g_autowalk.attached()) {
+        ImGui::Text("State: %s | %s", g_autowalk.ready() ? "ready" : "not ready",
+            g_autowalk.walking() ? "walking" : "off");
+        const auto& forward = g_autowalk.forward_key();
+        const auto& backward = g_autowalk.backward_key();
+        ImGui::Text("Forward: %s    Backward: %s", forward.empty() ? "unavailable" : forward.c_str(),
+            backward.empty() ? "unavailable" : backward.c_str());
+    }
+}
+
+static void render_movement_tab() {
+    render_autowalk_controls();
+    ImGui::Spacing();
+    ImGui::SeparatorText("Source movement (experimental)");
+    text_disabled_wrapped("Source movement changes take effect after a restart.");
+    const struct { const char* name; uint32_t bit; } patches[] = {
+        {"Source air strafing", overlay::SourceAirStrafing},
+        {"Source bunny hopping", overlay::SourceBunnyHopping},
+        {"Source hold-to-hop", overlay::SourceHoldToHop},
+    };
+    if (ImGui::BeginTable("Movement patches", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
+        ImGui::TableSetupColumn("Patch", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("This game", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("This game").x);
+        ImGui::TableSetupColumn("Next launch", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Next launch").x);
+        ImGui::TableHeadersRow();
+        for (const auto& patch : patches) {
+            const auto index = overlay_patch_index(patch.bit);
+            const bool available = index < g_app.enabled.size();
+            const bool running = (g_overlayRunningPatches & patch.bit) != 0;
+            ImGui::PushID(static_cast<int>(patch.bit));
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(patch.name);
+            if (available) {
+                const auto description = g_app.definitions[index].str("description");
+                if (!description.empty()) ImGui::SetItemTooltip("%s", description.c_str());
+            }
+            ImGui::TableSetColumnIndex(1);
+            ImGui::AlignTextToFramePadding();
+            if (running) ImGui::TextUnformatted("On");
+            else ImGui::TextColored(TEXT_MUTED, "%s", available && g_autowalk.attached() ? "Off" : "-");
+            ImGui::TableSetColumnIndex(2);
+            if (available) {
+                const bool requiresBunny = patch.bit == overlay::SourceHoldToHop &&
+                    !patch_enabled(overlay::SourceBunnyHopping);
+                bool enabled = g_app.enabled[index];
+                ImGui::BeginDisabled(requiresBunny);
+                if (ImGui::Checkbox("##enabled", &enabled)) {
+                    if (commit_patch_selection(index, enabled) == overlay::Result::Ok)
+                        set_status("Saved for next launch.");
+                    else
+                        set_status("Could not save Source movement settings.", true);
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                const bool nextLaunch = g_app.enabled[index] && !requiresBunny;
+                ImGui::TextColored(g_autowalk.attached() && nextLaunch != running ? TEXT_WARNING : TEXT_MUTED,
+                                   "%s", nextLaunch ? "On" : "Off");
+            } else {
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(TEXT_MUTED, "Unavailable");
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    text_disabled_wrapped("Hold-to-hop requires Bunny hopping; its saved choice is kept.");
+
+    ImGui::Spacing();
+    const bool airAvailable = overlay_patch_index(overlay::SourceAirStrafing) < g_app.enabled.size();
+    ImGui::BeginDisabled(!airAvailable);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Air acceleration");
+    ImGui::SameLine();
+    const float resetWidth = ImGui::CalcTextSize("Reset").x + 2.0f * ImGui::GetStyle().FramePadding.x;
+    ImGui::SetNextItemWidth(-resetWidth - ImGui::GetStyle().ItemSpacing.x);
+    constexpr char sliderId[] = "##Air acceleration";
+    static float draft = sourcemovement::airAcceleration;
+    if (ImGui::GetActiveID() != ImGui::GetID(sliderId)) draft = g_sourceAirAcceleration;
+    ImGui::SliderFloat(sliderId, &draft, sourcemovement::airAccelerationMin,
+        sourcemovement::airAccelerationMax, "%.2f", ImGuiSliderFlags_NoInput);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("0 suppresses Source steering without turning off the patch.");
+    bool commit = ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::SameLine();
+    if (ImGui::Button("Reset")) {
+        draft = sourcemovement::airAcceleration;
+        commit = true;
+    }
+    ImGui::EndDisabled();
+    if (airAvailable && commit) {
+        if (commit_air_acceleration(draft) == overlay::Result::Ok)
+            set_status("Air acceleration saved for next launch.");
+        else
+            set_status("Could not save air acceleration.", true);
+    }
+    text_disabled_wrapped("Air strafing only. Next launch; direction cap unchanged.");
+}
+
+static void render_others_tab() {
     ImGui::Spacing();
     ImGui::SeparatorText("In-game overlay");
     text_disabled_wrapped(g_autowalk.attached() ? "Close the game to change the overlay hotkey."
@@ -839,18 +1004,6 @@ static void render_autowalk_tab() {
     ImGui::EndDisabled();
     ImGui::PopID();
     if (!g_overlayWarning.empty()) text_colored_wrapped(TEXT_WARNING, g_overlayWarning.c_str());
-
-    ImGui::Spacing();
-    ImGui::SeparatorText("Autowalk session");
-    text_disabled_wrapped(g_autowalk.status().c_str());
-    if (g_autowalk.attached()) {
-        ImGui::Text("State: %s | %s", g_autowalk.ready() ? "ready" : "not ready",
-            g_autowalk.walking() ? "walking" : "off");
-        const auto& forward = g_autowalk.forward_key();
-        const auto& backward = g_autowalk.backward_key();
-        ImGui::Text("Forward: %s    Backward: %s", forward.empty() ? "unavailable" : forward.c_str(),
-            backward.empty() ? "unavailable" : backward.c_str());
-    }
 }
 
 static ImU32 crosshair_imgui_color(const crosshair::Color& color) {
@@ -1104,10 +1257,11 @@ static std::vector<std::string> selected_patch_ids() {
     return selected;
 }
 
-static size_t listed_patch_count() {
+static size_t launch_patch_count() {
     const auto viewPatch = view_patch_index();
+    const bool inactiveHold = patch_enabled(overlay::SourceHoldToHop) && !patch_enabled(overlay::SourceBunnyHopping);
     return std::count(g_app.enabled.begin(), g_app.enabled.end(), true) -
-        (viewPatch < g_app.enabled.size() && g_app.enabled[viewPatch]);
+        (viewPatch < g_app.enabled.size() && g_app.enabled[viewPatch]) - inactiveHold;
 }
 
 static void handle_launch_request(const std::vector<std::string>& selected) {
@@ -1155,7 +1309,8 @@ static void handle_launch_request(const std::vector<std::string>& selected) {
         g_app.definitions, g_app.log, fatal,
         &childProcess, &childPid, wantFov, &fovInstalled, &fovWarning,
         unarmedScale, armedProfile, options,
-        g_overlayHotkey.keys.empty() ? nullptr : &overlayOptions, &g_viewSettings, &g_viewLive);
+        g_overlayHotkey.keys.empty() ? nullptr : &overlayOptions, &g_viewSettings, &g_viewLive,
+        g_sourceAirAcceleration);
     g_unarmedScaleInstalled = ok ? unarmedScale : 0;
     g_unarmedTextureInstalled = ok && request.texture;
     HANDLE fovProcess = nullptr;
@@ -1174,6 +1329,8 @@ static void handle_launch_request(const std::vector<std::string>& selected) {
         g_overlayPid = g_overlay.status() ? childPid : 0;
         g_overlayRunningPatches = 0;
         for (const auto& id : selected) g_overlayRunningPatches |= overlay_patch(id);
+        if (!(g_overlayRunningPatches & overlay::SourceBunnyHopping))
+            g_overlayRunningPatches &= ~overlay::SourceHoldToHop;
         childProcess = nullptr; // primary handle ownership transferred
         if (fovProcess) {
             g_fov.attach(fovProcess, childPid, g_fovOpts.desired);
@@ -1192,7 +1349,7 @@ static void handle_launch_request(const std::vector<std::string>& selected) {
     }
     save_config();
     if (ok) {
-        set_status("Launched with " + std::to_string(listed_patch_count()) + " patch(es)." +
+        set_status("Launched with " + std::to_string(launch_patch_count()) + " patch(es)." +
             (fovControllerAttached ? " Dynamic FOV control attached." : "") +
             (g_unarmedScaleInstalled != 0 || g_crosshairLive.active() || g_unarmedTextureInstalled
                 ? " Reticle patch installed." : ""));
@@ -1279,6 +1436,11 @@ static void render_patch_row(size_t index, const std::string& name, const std::s
     ImGui::PopID();
 }
 
+static bool is_listed_patch(size_t index, size_t viewPatch) {
+    return index != viewPatch &&
+        !(overlay_patch(g_app.definitions[index].str("id")) & sourceMovementPatches);
+}
+
 static void render_patches_tab() {
     ImGui::SeparatorText("Game paths");
     static char exeDraft[MAX_PATH]{};
@@ -1301,11 +1463,17 @@ static void render_patches_tab() {
     size_t viewPatch = view_patch_index();
     ImGui::SameLine();
     if (ImGui::Button("Reload list")) {
-        const bool viewEnabled = viewPatch < g_app.enabled.size() && g_app.enabled[viewPatch];
+        const auto previous = selected_patch_ids();
         g_app.log.clear();
         load_definitions();
         viewPatch = view_patch_index();
-        if (viewPatch < g_app.enabled.size()) g_app.enabled[viewPatch] = viewEnabled;
+        if (g_app.log.empty()) {
+            for (size_t k = 0; k < g_app.definitions.size(); ++k) {
+                if (!is_listed_patch(k, viewPatch))
+                    g_app.enabled[k] = std::find(previous.begin(), previous.end(),
+                        g_app.definitions[k].str("id")) != previous.end();
+            }
+        }
         if (g_app.log.empty()) set_status("Reloaded patches.json.");
         else set_status(g_app.log.back().text, true);
     }
@@ -1313,7 +1481,7 @@ static void render_patches_tab() {
     ImGui::SameLine();
     if (ImGui::Button("Disable listed")) {
         for (size_t k = 0; k < g_app.enabled.size(); ++k) {
-            if (k != viewPatch) g_app.enabled[k] = false;
+            if (is_listed_patch(k, viewPatch)) g_app.enabled[k] = false;
         }
         save_config();
         set_status("All listed patches disabled.");
@@ -1321,8 +1489,7 @@ static void render_patches_tab() {
     ImGui::SetItemTooltip("Disable all startup patches in this list, including any hidden by the filter.");
 
     const std::string_view filter(search);
-    const bool hasViewPatch = viewPatch < g_app.enabled.size();
-    const size_t total = g_app.definitions.size() - hasViewPatch;
+    size_t total = 0;
     size_t matched = 0;
     size_t enabled = 0;
     if (ImGui::BeginTable("patches", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
@@ -1330,7 +1497,8 @@ static void render_patches_tab() {
         ImGui::TableSetupColumn("Enabled", ImGuiTableColumnFlags_WidthFixed, 84.0f);
         ImGui::TableHeadersRow();
         for (size_t k = 0; k < g_app.definitions.size(); ++k) {
-            if (k == viewPatch) continue;
+            if (!is_listed_patch(k, viewPatch)) continue;
+            ++total;
             const auto& def = g_app.definitions[k];
             const std::string name = def.str("name", def.str("id"));
             const auto match = std::search(name.begin(), name.end(), filter.begin(), filter.end(),
@@ -1404,21 +1572,26 @@ static void render_ui() {
     const ImVec2 headerOrigin = ImGui::GetCursorScreenPos();
     const float headerWidth = ImGui::GetContentRegionAvail().x;
     const float footerHeight = 2.0f * ImGui::GetTextLineHeightWithSpacing() + 8.0f;
-    const float tabWidth = headerWidth >= 640.0f ? 76.0f : 0.0f;
     const struct { const char* label; void (*draw)(); } pages[] = {
         {"Patches", render_patches_tab},
         {"Crosshair", [] { render_crosshair_tab(g_autowalk.attached()); }},
         {"FOV", render_fov_tab},
         {"View", render_view_tab},
-        {"Others", render_autowalk_tab},
+        {"Movement", render_movement_tab},
+        {"Others", render_others_tab},
     };
     const ImVec2 pagePadding = ImGui::GetStyle().FramePadding;
+    const bool compact = headerWidth < 640.0f;
+    const float tabArea = headerWidth - launchWidth - launchGap -
+        ImGui::GetStyle().ItemInnerSpacing.x * (IM_ARRAYSIZE(pages) - 1);
+    // Both padded tab helpers add six horizontal pixels to the frame padding.
+    const float tabWidth = std::min(76.0f, tabArea / IM_ARRAYSIZE(pages) - 2.0f * (pagePadding.x + 12.0f));
     bool launchRequested = false;
-    if (!tabWidth) ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, pagePadding.y));
+    if (compact) ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f, pagePadding.y));
     if (style::begin_padded_tab_bar("main_tabs", launchWidth + launchGap)) {
         const ImVec2 pageOrigin = ImGui::GetCursorPos();
         ImGui::SetCursorScreenPos(ImVec2(headerOrigin.x + headerWidth - launchWidth, headerOrigin.y));
-        const auto patchCount = listed_patch_count();
+        const auto patchCount = launch_patch_count();
         const auto buttonLabel = "Launch (" + std::to_string(patchCount) + ")###launch";
         const bool attached = g_autowalk.attached();
         ImGui::BeginDisabled(attached);
@@ -1429,7 +1602,10 @@ static void render_ui() {
             ImGui::SetTooltip("Close the running game before launching again.");
         ImGui::SetCursorPos(pageOrigin);
         for (const auto& page : pages) {
-            if (!style::begin_padded_tab_item(page.label, tabWidth)) continue;
+            // The compact strip skips the extra horizontal padding but keeps the same tab IDs.
+            const bool selected = compact ? ImGui::BeginTabItem((std::string(page.label) + "###" + page.label).c_str())
+                : style::begin_padded_tab_item(page.label, tabWidth);
+            if (!selected) continue;
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, TOP_SECTION_GAP));
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, pagePadding);
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 7.0f);
@@ -1442,7 +1618,7 @@ static void render_ui() {
         }
         style::end_padded_tab_bar();
     }
-    if (!tabWidth) ImGui::PopStyleVar();
+    if (compact) ImGui::PopStyleVar();
     // Let edited controls commit before using the selected patches and paths.
     if (launchRequested) {
         handle_launch_request(selected_patch_ids());
@@ -1468,17 +1644,10 @@ static overlay::Result set_overlay_patch(uint32_t argument) {
     using overlay::Result;
     const auto bit = argument >> 1;
     if (bit != overlay::FocusPause && bit != overlay::CursorClip && bit != overlay::WindowsLayout &&
-        bit != overlay::ZeroHeadBob)
+        bit != overlay::ZeroHeadBob && bit != overlay::SourceAirStrafing && bit != overlay::SourceBunnyHopping &&
+        bit != overlay::SourceHoldToHop)
         return Result::Invalid;
-    for (size_t i = 0; i < g_app.definitions.size(); ++i) {
-        if (overlay_patch(g_app.definitions[i].str("id")) != bit) continue;
-        const bool before = g_app.enabled[i];
-        g_app.enabled[i] = (argument & 1u) != 0;
-        if (save_config()) return Result::Ok;
-        g_app.enabled[i] = before;
-        return Result::SaveFailed;
-    }
-    return Result::Invalid;
+    return commit_patch_selection(overlay_patch_index(bit), (argument & 1u) != 0);
 }
 
 static void cancel_overlay_preview() {
@@ -1526,6 +1695,8 @@ static overlay::Result apply_overlay_edit(const overlay::Edit& edit) {
     switch (edit.action) {
     case Action::SetPatch:
         return set_overlay_patch(edit.argument);
+    case Action::SetAirAcceleration:
+        return edit.argument == 0 ? commit_air_acceleration(edit.degrees) : Result::Invalid;
     case Action::SetView:
         return edit.argument <= 1 ? commit_view(edit.camera, edit.argument != 0) : Result::Invalid;
     case Action::SetFov: {
@@ -1619,6 +1790,7 @@ static overlay::View overlay_view() {
                          crosshair::appearance_for(g_crosshairOpts, crosshair::Target::Armed)),
                     g_crosshairOpts.spreadSpeed};
     view.camera = g_viewSettings;
+    view.airAcceleration = g_sourceAirAcceleration;
     return view;
 }
 
@@ -1683,6 +1855,7 @@ static void tick_game_session() {
     if (!g_autowalk.attached()) {
         g_overlay.reset();
         g_overlayPid = 0;
+        g_overlayRunningPatches = 0;
         g_crosshairLive.reset();
         g_viewLive.reset();
         g_overlayViewPreview = false;

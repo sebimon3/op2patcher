@@ -1,6 +1,7 @@
 #include "overlay_graphics.h"
 #include "overlay_input.h"
 #include "overlay_protocol.h"
+#include "source_movement.h"
 
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
@@ -50,6 +51,7 @@ struct Runtime {
 
 Runtime runtime;
 std::atomic<bool> ready{false};
+std::atomic<bool> gameplayBlocked{false};
 std::atomic_flag initializing = ATOMIC_FLAG_INIT;
 SRWLOCK callbackLock = SRWLOCK_INIT;
 
@@ -91,6 +93,8 @@ bool input_open() { return runtime.input.phase() == Phase::Open; }
 
 void close_input() {
     runtime.input.request_close();
+    gameplayBlocked.store(runtime.input.phase() != Phase::Closed || runtime.pending[0].count ||
+                          runtime.pending[1].count, std::memory_order_release);
     runtime.requests->panelFrame.store(0, std::memory_order_release);
     runtime.graphics.close();
 }
@@ -251,9 +255,10 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
         for (size_t i = 0; i < inputCount; ++i) feed_mouse(original[i]);
     }
     if (before == Phase::Open && !input_open()) close_input();
-    runtime.requests->interactiveFrame.store(
-        runtime.input.phase() != Phase::Closed || runtime.pending[0].count || runtime.pending[1].count ? now : 0,
-        std::memory_order_release);
+    const bool blocked = runtime.input.phase() != Phase::Closed || runtime.pending[0].count ||
+        runtime.pending[1].count;
+    gameplayBlocked.store(blocked, std::memory_order_release);
+    runtime.requests->interactiveFrame.store(blocked ? now : 0, std::memory_order_release);
     return result;
 }
 
@@ -268,6 +273,10 @@ HRESULT WINAPI mouse(IDirectInputDevice8W* device, DWORD size, DIDEVICEOBJECTDAT
 }
 
 } // namespace
+
+bool sourcemovement::overlay_blocks_movement() {
+    return gameplayBlocked.load(std::memory_order_acquire);
+}
 
 extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const overlay::InitRequest* request) noexcept {
     if (!request || request->size != sizeof(*request) || request->protocolVersion != overlay::version ||

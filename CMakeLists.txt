@@ -19,12 +19,16 @@ add_library(op2_armed_reticle SHARED
     src/crosshair_armed_entry.asm src/crosshair_armed_frame.cpp src/crosshair_armed_payload.cpp
     src/crosshair_fallback_render.cpp ${crosshair_common}
     src/overlay_runtime.cpp src/overlay_graphics.cpp src/overlay_panel.cpp src/third_person_runtime.cpp
-    src/head_bob_runtime.cpp ${ui_common}
+    src/head_bob_runtime.cpp src/source_movement_runtime.cpp src/source_movement_mesh_entry.asm ${ui_common}
     ${imgui}/imgui.cpp ${imgui}/imgui_draw.cpp ${imgui}/imgui_tables.cpp ${imgui}/imgui_widgets.cpp
     ${imgui}/backends/imgui_impl_dx9.cpp)
 set_target_properties(op2_armed_reticle PROPERTIES OUTPUT_NAME op2launcher)
 target_include_directories(op2_armed_reticle PRIVATE ${imgui})
 target_link_libraries(op2_armed_reticle PRIVATE user32 imm32)
+option(OP2_SOURCE_HOP_DIAGNOSTICS "Record private Source hop handoff telemetry" OFF)
+if(OP2_SOURCE_HOP_DIAGNOSTICS)
+    target_compile_definitions(op2_armed_reticle PRIVATE OP2_SOURCE_HOP_DIAGNOSTICS)
+endif()
 
 add_custom_target(generate_launcher_payload_hash
     COMMAND ${CMAKE_COMMAND} "-DPAYLOAD=$<TARGET_FILE:op2_armed_reticle>"
@@ -43,6 +47,9 @@ add_executable(op2_launcher WIN32
     ${imgui}/imgui.cpp ${imgui}/imgui_draw.cpp ${imgui}/imgui_tables.cpp ${imgui}/imgui_widgets.cpp
     ${imgui}/backends/imgui_impl_win32.cpp ${imgui}/backends/imgui_impl_dx9.cpp)
 add_dependencies(op2_launcher generate_launcher_payload_hash)
+if(OP2_SOURCE_HOP_DIAGNOSTICS)
+    target_compile_definitions(op2_launcher PRIVATE OP2_SOURCE_HOP_DIAGNOSTICS)
+endif()
 target_include_directories(op2_launcher PRIVATE ${imgui} "$<TARGET_FILE_DIR:op2_armed_reticle>")
 target_compile_definitions(op2_launcher PRIVATE IMGUI_IMPL_WIN32_DISABLE_GAMEPAD)
 target_link_libraries(op2_launcher PRIVATE d3d9 dwmapi user32 gdi32 comctl32 ole32 advapi32 bcrypt psapi)

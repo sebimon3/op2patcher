@@ -415,9 +415,9 @@ namespace patcher {
                           int unarmedScaleExponent,
                           const crosshair::Appearance* armedProfile,
                            const crosshair::LaunchOptions* crosshairOptions,
-                            const overlay::LaunchOptions* overlayOptions,
-                            const thirdperson::Settings* viewSettings,
-                            thirdperson::LiveSession* viewLive) {
+                             const overlay::LaunchOptions* overlayOptions,
+                             const thirdperson::Settings* viewSettings,
+                             thirdperson::LiveSession* viewLive, float sourceAirAcceleration) {
         if (childProcess) *childProcess = nullptr;
         if (childPid) *childPid = 0;
         if (dynamicFovInstalled) *dynamicFovInstalled = false;
@@ -439,6 +439,19 @@ namespace patcher {
         const bool keyboardCandidate = selected_type("keyboard_layout");
         const bool thirdPersonCandidate = selected_type("third_person");
         const bool headBobCandidate = selected_type("zero_head_bob");
+        sourcemovement::InitRequest sourceMovementRequest;
+        sourceMovementRequest.features = 0;
+        if (selected_type("source_air_strafing")) sourceMovementRequest.features |= sourcemovement::AirStrafing;
+        if (selected_type("source_bunny_hopping")) {
+            sourceMovementRequest.features |= sourcemovement::BunnyHopping;
+            if (selected_type("source_hold_to_hop")) sourceMovementRequest.features |= sourcemovement::HoldToHop;
+        }
+        const bool sourceMovementCandidate = sourceMovementRequest.features != 0;
+        if (!sourcemovement::valid_air_acceleration(sourceAirAcceleration)) {
+            fatalError = "Invalid Source air acceleration.";
+            return false;
+        }
+        sourceMovementRequest.airAcceleration = sourceAirAcceleration;
         if (unarmedScaleExponent < -1 || unarmedScaleExponent > 2) {
             fatalError = "Invalid Unarmed reticle scale.";
             return false;
@@ -461,17 +474,27 @@ namespace patcher {
         const bool reticleCandidate = loadRenderer || unarmedScaleExponent != 0 || spreadSpeed != 0.0f;
         uint64_t liveAddress = 0, unarmedTextureSlot = 0;
         crosshair::LiveSession liveSession;
-        const int loadPatchCount = keyboardCandidate + reticleCandidate + thirdPersonCandidate + headBobCandidate;
+        const int loadPatchCount = keyboardCandidate + reticleCandidate + thirdPersonCandidate + headBobCandidate +
+                                   sourceMovementCandidate;
         const bool installAtLoad = loadPatchCount != 0;
         const std::string loadPatch = loadPatchCount > 1 ? "Game patches" :
             keyboardCandidate ? "Keyboard layout patch" : thirdPersonCandidate ? "Better third person" :
-            headBobCandidate ? "Fix zero head bob" : "Crosshair";
+            headBobCandidate ? "Fix zero head bob" : sourceMovementCandidate ? "Source movement" : "Crosshair";
         crosshairfallback::Payload reticlePayload;
         crosshairfallback::Payload overlayPayload;
         crosshairfallback::Payload thirdPersonPayload;
         crosshairfallback::Payload headBobPayload;
+        crosshairfallback::Payload sourceMovementPayload;
         thirdperson::InitRequest thirdPersonRequest;
         headbob::InitRequest headBobRequest;
+#ifdef OP2_SOURCE_HOP_DIAGNOSTICS
+        if (sourceMovementCandidate) {
+            wchar_t traceOnly[2]{};
+            sourceMovementRequest.observeOnly =
+                GetEnvironmentVariableW(L"OP2_SOURCE_MOVEMENT_TRACE_ONLY", traceOnly, 2) == 1 &&
+                traceOnly[0] == L'1';
+        }
+#endif
         thirdperson::LiveSession viewSession;
         if (thirdPersonCandidate && viewSettings) {
             if (!thirdperson::valid_settings(*viewSettings)) {
@@ -518,6 +541,10 @@ namespace patcher {
         }
         if (headBobCandidate && !headBobPayload.verify(fatalError, headbob::initExport)) {
             fatalError = "Fix zero head bob: " + fatalError;
+            return false;
+        }
+        if (sourceMovementCandidate && !sourceMovementPayload.verify(fatalError, sourcemovement::initExport)) {
+            fatalError = "Source movement: " + fatalError;
             return false;
         }
         if (overlayOptions) {
@@ -593,7 +620,9 @@ namespace patcher {
                 if (!apply_cursor_stub(pi.hProcess, def, gameBase, log)) { ok = false; break; }
             } else if (type == "memory") {
                 deferred.push_back(&def);
-            } else if (type == "keyboard_layout" || type == "third_person" || type == "zero_head_bob") {
+            } else if (type == "keyboard_layout" || type == "third_person" || type == "zero_head_bob" ||
+                       type == "source_air_strafing" || type == "source_bunny_hopping" ||
+                       type == "source_hold_to_hop") {
                 // Verified startup patches are installed outside this loop.
             } else {
                 log_line(log, "Unknown patch type: " + type, true);
@@ -645,6 +674,12 @@ namespace patcher {
                     if (!thirdperson::install(pi.hProcess, startupGameFile.value, xrBase,
                                               thirdPersonRequest.slots, error)) return false;
                 }
+                if (sourceMovementCandidate) {
+                    sourceMovementRequest.engine = gameBase;
+                    sourceMovementRequest.game = xrBase;
+                    if (!sourcemovement::install(pi.hProcess, startupGameFile.value, xrBase,
+                            sourceMovementRequest.features, sourceMovementRequest.slots, error)) return false;
+                }
                 return !keyboardCandidate || keyboardlayout::install_game(pi.hProcess, gameBase, xrBase, error);
             };
             if (!startup::install_at_load(pi, L"xrGame.dll", install, fatalError)) {
@@ -673,13 +708,16 @@ namespace patcher {
                 if (live) log_line(log, "Crosshair: live Armed profile and Unarmed scale enabled.");
                 if (texture) log_line(log, "Unarmed reticle: exported DDS loaded for the native quad.");
             }
-            const char* failedCameraPatch = nullptr;
+            const char* failedPayload = nullptr;
             if (thirdPersonCandidate && !thirdPersonPayload.start_third_person(pi.hProcess, thirdPersonRequest, fatalError))
-                failedCameraPatch = "Better third person";
+                failedPayload = "Better third person";
             else if (headBobCandidate && !headBobPayload.start_head_bob(pi.hProcess, headBobRequest, fatalError))
-                failedCameraPatch = "Fix zero head bob";
-            if (failedCameraPatch) {
-                fatalError = std::string(failedCameraPatch) + ": " + fatalError;
+                failedPayload = "Fix zero head bob";
+            else if (sourceMovementCandidate &&
+                     !sourceMovementPayload.start_source_movement(pi.hProcess, sourceMovementRequest, fatalError))
+                failedPayload = "Source movement";
+            if (failedPayload) {
+                fatalError = std::string(failedPayload) + ": " + fatalError;
                 log_line(log, fatalError, true);
                 TerminateProcess(pi.hProcess, 1);
                 WaitForSingleObject(pi.hProcess, 5000);
@@ -691,6 +729,13 @@ namespace patcher {
                 log_line(log, "Better third person: shoulder camera and native ADS relays verified.");
             if (headBobCandidate)
                 log_line(log, "Fix zero head bob: verified first-person camera relay.");
+            if (sourceMovementCandidate) {
+                log_line(log, sourceMovementRequest.observeOnly ? "Source movement: native trace only." :
+                         "Source movement: verified local movement relays.");
+                if (sourceMovementRequest.features & sourcemovement::BunnyHopping)
+                    log_line(log, sourceMovementRequest.features & sourcemovement::HoldToHop ?
+                             "Source movement: hold-to-hop selected." : "Source movement: timed hops selected.");
+            }
             log_line(log, "Startup debugger detached.");
         } else if (ResumeThread(pi.hThread) == (DWORD)-1) {
             DWORD error = GetLastError();

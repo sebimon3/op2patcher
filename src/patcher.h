@@ -3,6 +3,7 @@
 #include <vector>
 #include <windows.h>
 #include "mini_json.h"
+#include "source_movement_math.h"
 
 struct LogLine {
     std::string text;
@@ -31,5 +32,6 @@ namespace patcher {
         const crosshair::LaunchOptions* crosshairOptions = nullptr,
         const overlay::LaunchOptions* overlayOptions = nullptr,
         const thirdperson::Settings* viewSettings = nullptr,
-        thirdperson::LiveSession* viewLive = nullptr);
+        thirdperson::LiveSession* viewLive = nullptr,
+        float sourceAirAcceleration = sourcemovement::airAcceleration);
 }

@@ -42,6 +42,9 @@
     },
     "hotkeyEnabled": false
   },
+  "movement": {
+    "airAcceleration": 10
+  },
   "autowalk": {
     "enabled": false,
     "toggleBinding": []

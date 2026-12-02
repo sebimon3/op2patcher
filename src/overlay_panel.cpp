@@ -4,6 +4,7 @@
 #include "crosshair_live.h"
 #include "hotkeys.h"
 #include "imgui_internal.h"
+#include "source_movement_math.h"
 #include "style.h"
 #include "third_person_ui.h"
 
@@ -25,7 +26,8 @@ const char* result_text(Result result, Action action) {
     switch (result) {
     case Result::Ok:
         switch (action) {
-        case Action::SetPatch: return "Saved for next launch.";
+        case Action::SetPatch:
+        case Action::SetAirAcceleration: return "Saved for next launch.";
         case Action::ApplyFov:
         case Action::RestoreFov: return "FOV updated in this game.";
         case Action::ExportReticle: return "DDS saved beside the launcher.";
@@ -117,6 +119,7 @@ bool Panel::save_reticle() {
 void Panel::close() noexcept {
     overwriteConfirm_ = false;
     appearanceDirty_ = false;
+    airAccelerationEditing_ = false;
     if (!pendingTicket_) {
         observedAckWord_ = 0;
         fovDirty_ = false;
@@ -129,6 +132,10 @@ void Panel::close() noexcept {
 void Panel::draw_patches(bool busy) {
     ImGui::SeparatorText("Startup patches");
     text_wrapped("Next-launch settings take effect after a restart.");
+    draw_patch_states(busy, false);
+}
+
+void Panel::draw_patch_states(bool busy, bool movement) {
     if (!haveView_) return;
 
     const struct { const char* name; const char* id; uint32_t bit; } patches[] = {
@@ -136,6 +143,9 @@ void Panel::draw_patches(bool busy) {
         {"Confine cursor to game window", "##cursor_clip", CursorClip},
         {"Use Windows keyboard layout", "##windows_layout", WindowsLayout},
         {"Fix zero head bob", "##zero_head_bob", ZeroHeadBob},
+        {"Source air strafing", "##source_air_strafing", SourceAirStrafing},
+        {"Source bunny hopping", "##source_bunny_hopping", SourceBunnyHopping},
+        {"Source hold-to-hop", "##source_hold_to_hop", SourceHoldToHop},
     };
     if (!ImGui::BeginTable("Patch states", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
         return;
@@ -143,7 +153,9 @@ void Panel::draw_patches(bool busy) {
     ImGui::TableSetupColumn("This game", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("This game").x);
     ImGui::TableSetupColumn("Next launch", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Next launch").x);
     ImGui::TableHeadersRow();
+    constexpr uint32_t movementPatches = SourceAirStrafing | SourceBunnyHopping | SourceHoldToHop;
     for (const auto& patch : patches) {
+        if (((patch.bit & movementPatches) != 0) != movement) continue;
         const bool available = (latest_.availablePatches & patch.bit) != 0;
         const bool running = (latest_.runningPatches & patch.bit) != 0;
         ImGui::TableNextRow();
@@ -160,8 +172,10 @@ void Panel::draw_patches(bool busy) {
             ImGui::TextColored(muted, "Unavailable");
             continue;
         }
+        const bool requiresBunny = patch.bit == SourceHoldToHop &&
+            !(latest_.availablePatches & savedPatchesDraft_ & SourceBunnyHopping);
         bool enabled = (savedPatchesDraft_ & patch.bit) != 0;
-        ImGui::BeginDisabled(busy);
+        ImGui::BeginDisabled(busy || requiresBunny);
         if (ImGui::Checkbox(patch.id, &enabled)) {
             savedPatchesDraft_ = enabled ? savedPatchesDraft_ | patch.bit : savedPatchesDraft_ & ~patch.bit;
             patchesDirty_ = true;
@@ -169,8 +183,8 @@ void Panel::draw_patches(bool busy) {
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
-        if (enabled == running) ImGui::TextColored(muted, "%s", enabled ? "On" : "Off");
-        else ImGui::TextColored(warning, "%s", enabled ? "On" : "Off");
+        const bool nextLaunch = enabled && !requiresBunny;
+        ImGui::TextColored(nextLaunch == running ? muted : warning, "%s", nextLaunch ? "On" : "Off");
     }
     ImGui::EndTable();
 }
@@ -411,14 +425,47 @@ bool Panel::draw_view(bool busy) {
     return changes.active;
 }
 
-void Panel::draw_autowalk(bool busy) {
+bool Panel::draw_movement(bool busy) {
     ImGui::SeparatorText("Autowalk");
     bool enabled = (latest_.flags & AutowalkEnabled) != 0;
     ImGui::BeginDisabled(busy);
     if (ImGui::Checkbox("Enable Autowalk", &enabled)) send({Action::SetAutowalk, enabled ? 1u : 0u});
     ImGui::EndDisabled();
-    text_wrapped("Use the configured shortcut to start or stop walking in this game.");
-    text_wrapped("Change the shortcut on the launcher's Others tab.");
+    text_wrapped("Use your shortcut to start or stop walking in this game.");
+    text_wrapped("Set the shortcut on the launcher's Movement tab.");
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Source movement (experimental)");
+    text_wrapped("Source movement changes take effect after a restart.");
+    draw_patch_states(busy, true);
+    text_wrapped("Hold-to-hop requires Bunny hopping; its saved choice is kept.");
+
+    ImGui::Spacing();
+    const bool airAvailable = (latest_.availablePatches & SourceAirStrafing) != 0;
+    if (!airAccelerationEditing_ && !(pendingTicket_ && submittedAction_ == Action::SetAirAcceleration))
+        airAccelerationDraft_ = latest_.airAcceleration;
+    ImGui::BeginDisabled(busy || !airAvailable);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Air acceleration");
+    ImGui::SameLine();
+    const float resetWidth = ImGui::CalcTextSize("Reset").x + 2.0f * ImGui::GetStyle().FramePadding.x;
+    ImGui::SetNextItemWidth(-resetWidth - ImGui::GetStyle().ItemSpacing.x);
+    ImGui::SliderFloat("##Air acceleration", &airAccelerationDraft_, sourcemovement::airAccelerationMin,
+        sourcemovement::airAccelerationMax, "%.2f", ImGuiSliderFlags_NoInput);
+    const bool active = ImGui::IsItemActive();
+    bool commit = ImGui::IsItemDeactivatedAfterEdit();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("0 suppresses Source steering without turning off the patch.");
+    ImGui::SameLine();
+    if (ImGui::Button("Reset")) {
+        airAccelerationDraft_ = sourcemovement::airAcceleration;
+        commit = true;
+    }
+    ImGui::EndDisabled();
+    if (!busy && airAvailable && commit && airAccelerationDraft_ != latest_.airAcceleration)
+        send({Action::SetAirAcceleration, 0, airAccelerationDraft_});
+    text_wrapped("Air strafing only. Next launch; direction cap unchanged.");
+    return active;
 }
 
 bool Panel::draw(const Status& status, Requests& requests) {
@@ -474,6 +521,7 @@ bool Panel::draw(const Status& status, Requests& requests) {
 
     bool open = true;
     bool cameraActive = false;
+    bool airAccelerationActive = false;
     if (ImGui::Begin(panelTitle, &open, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse |
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         const float footerHeight = 3.0f * ImGui::GetTextLineHeightWithSpacing() + 6.0f;
@@ -482,7 +530,7 @@ bool Panel::draw(const Status& status, Requests& requests) {
             draw_tab_page("Crosshair", footerHeight, [&] { draw_crosshair(busy); });
             draw_tab_page("FOV", footerHeight, [&] { draw_fov(busy); });
             draw_tab_page("View", footerHeight, [&] { cameraActive = draw_view(busy); });
-            draw_tab_page("Others", footerHeight, [&] { draw_autowalk(busy); });
+            draw_tab_page("Movement", footerHeight, [&] { airAccelerationActive = draw_movement(busy); });
             ImGui::EndTabBar();
         }
         const Result ackResult = static_cast<Result>(value(observedAckWord_));
@@ -494,6 +542,7 @@ bool Panel::draw(const Status& status, Requests& requests) {
         draw_footer(status.hotkey, message, failed, open);
     }
     ImGui::End();
+    airAccelerationEditing_ = airAccelerationActive;
     if (!cameraActive && cameraDirty_ && !pendingTicket_) {
         cameraDirty_ = false;
         preview(Edit{Action::CancelViewPreview});
