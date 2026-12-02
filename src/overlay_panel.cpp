@@ -135,6 +135,7 @@ void Panel::draw_patches(bool busy) {
         {"Keep game running when unfocused", "##focus_pause", FocusPause},
         {"Confine cursor to game window", "##cursor_clip", CursorClip},
         {"Use Windows keyboard layout", "##windows_layout", WindowsLayout},
+        {"Fix zero head bob", "##zero_head_bob", ZeroHeadBob},
     };
     if (!ImGui::BeginTable("Patch states", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
         return;

@@ -39,6 +39,7 @@ enum Patch : uint32_t {
     CursorClip = 2u,
     WindowsLayout = 4u,
     BetterThirdPerson = 8u,
+    ZeroHeadBob = 16u,
 };
 
 struct FovOptions {

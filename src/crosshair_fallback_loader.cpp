@@ -203,6 +203,10 @@ bool Payload::start_third_person(HANDLE child, const thirdperson::InitRequest& r
                           request.slots.data(), request.slots.size(), error, true);
 }
 
+bool Payload::start_head_bob(HANDLE child, const headbob::InitRequest& request, std::string& error) const {
+    return start_verified(child, &request, sizeof(request), headbob::initialized, &request.slot, 1, error);
+}
+
 bool Payload::start(HANDLE child, const crosshairarmed::InitRequest& request, std::string& error,
                     const crosshair::TexturePixels* texture) const {
     if (static_cast<bool>(request.unarmedSlot) != (texture != nullptr)) {

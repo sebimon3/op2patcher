@@ -59,6 +59,12 @@
     "type": "keyboard_layout"
   },
   {
+    "id": "fix_zero_head_bob",
+    "name": "Fix zero head bob",
+    "description": "At exactly zero Head Bob (Camera waggle), removes first-person footstep bob, landing dip, aim sway, and camera flinch from gunfire and Psy-Dog ranged attacks. Nonzero values use stock behavior. Applies next launch; supported stock build only.",
+    "type": "zero_head_bob"
+  },
+  {
     "id": "better_third_person",
     "name": "Better third person",
     "description": "Closer over-the-shoulder camera with wall clearance. Aiming uses the weapon's native first-person sights and returns to chase view afterward. Freelook is unchanged. Applies next launch; supported stock build only.",

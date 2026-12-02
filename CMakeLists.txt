@@ -18,7 +18,8 @@ set(ui_common src/style.cpp src/hotkeys.cpp src/crosshair_appearance_ui.cpp src/
 add_library(op2_armed_reticle SHARED
     src/crosshair_armed_entry.asm src/crosshair_armed_frame.cpp src/crosshair_armed_payload.cpp
     src/crosshair_fallback_render.cpp ${crosshair_common}
-    src/overlay_runtime.cpp src/overlay_graphics.cpp src/overlay_panel.cpp src/third_person_runtime.cpp ${ui_common}
+    src/overlay_runtime.cpp src/overlay_graphics.cpp src/overlay_panel.cpp src/third_person_runtime.cpp
+    src/head_bob_runtime.cpp ${ui_common}
     ${imgui}/imgui.cpp ${imgui}/imgui_draw.cpp ${imgui}/imgui_tables.cpp ${imgui}/imgui_widgets.cpp
     ${imgui}/backends/imgui_impl_dx9.cpp)
 set_target_properties(op2_armed_reticle PROPERTIES OUTPUT_NAME op2launcher)

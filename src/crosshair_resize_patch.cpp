@@ -6,6 +6,7 @@
 #include "crosshair_resize_code.h"
 #include "crosshair_spread_code.h"
 #include "crosshair_settings.h"
+#include "head_bob.h"
 #include "near_code_allocation.h"
 #include "overlay_install.h"
 #include "third_person_install.h"
@@ -141,6 +142,32 @@ bool install_code(HANDLE process, uint64_t gameBase, uint32_t siteRva,
     return true;
 }
 } // namespace
+
+namespace headbob {
+bool install(HANDLE child, HANDLE verifiedEngine, uint64_t engine, uint64_t& slot, std::string& error) {
+    // Preserve the original return address and all seven native arguments.
+    // RAX already holds the effect vtable for the inactive relay.
+    constexpr uint32_t site = 0x88bf0;
+    constexpr std::array<uint8_t, 6> expected{0x48, 0x8b, 0xcf, 0xff, 0x50, 0x18};
+    constexpr std::array<uint8_t, 3> receiver{0x48, 0x8b, 0xcf}; // mov rcx,rdi
+    slot = 0;
+    if (!verify_renderer(child, verifiedEngine, engine, 0x88bc8, 0x87fc8, 0x40)) {
+        error = "Fix zero head bob: camera effector call differs from the verified engine.";
+        return false;
+    }
+
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto dispatch = crosshairfallback::relay_code(system.dwPageSize -
+        static_cast<unsigned>(receiver.size()), 0x18);
+    std::vector<uint8_t> code(receiver.begin(), receiver.end());
+    code.insert(code.end(), dispatch.begin(), dispatch.end());
+    if (install_code(child, engine, site, expected, code.data(), code.size(), system.dwPageSize, slot, error))
+        return true;
+    error = "Fix zero head bob: camera relay installation failed (" + error + ")";
+    return false;
+}
+} // namespace headbob
 
 namespace overlay {
 bool install(HANDLE child, HANDLE verifiedEngine, uint64_t engine, Slots& slots, std::string& error) {

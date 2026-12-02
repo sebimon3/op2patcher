@@ -29,6 +29,7 @@
 #include "crosshair_live_session.h"
 #include "crosshair_geometry.h"
 #include "crosshair_appearance_ui.h"
+#include "head_bob.h"
 #include "overlay_session.h"
 #include "third_person_config.h"
 #include "third_person_live_session.h"
@@ -184,6 +185,7 @@ static uint32_t overlay_patch(const std::string& id) {
     if (id == "focus_pause") return overlay::FocusPause;
     if (id == "cursor_clip") return overlay::CursorClip;
     if (id == "windows_keyboard_layout") return overlay::WindowsLayout;
+    if (id == headbob::patchId) return overlay::ZeroHeadBob;
     if (id == thirdperson::patchId) return overlay::BetterThirdPerson;
     return 0;
 }
@@ -1465,7 +1467,8 @@ static bool service_overlay_input() {
 static overlay::Result set_overlay_patch(uint32_t argument) {
     using overlay::Result;
     const auto bit = argument >> 1;
-    if (bit != overlay::FocusPause && bit != overlay::CursorClip && bit != overlay::WindowsLayout)
+    if (bit != overlay::FocusPause && bit != overlay::CursorClip && bit != overlay::WindowsLayout &&
+        bit != overlay::ZeroHeadBob)
         return Result::Invalid;
     for (size_t i = 0; i < g_app.definitions.size(); ++i) {
         if (overlay_patch(g_app.definitions[i].str("id")) != bit) continue;

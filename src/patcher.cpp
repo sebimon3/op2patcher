@@ -430,14 +430,15 @@ namespace patcher {
         }
 
         bool fovCandidate = enableDynamicFov;
-        const bool keyboardCandidate = std::any_of(definitions.begin(), definitions.end(), [&](const JsonValue& def) {
-            return def.str("type") == "keyboard_layout" &&
-                   std::find(enabledIds.begin(), enabledIds.end(), def.str("id")) != enabledIds.end();
-        });
-        const bool thirdPersonCandidate = std::any_of(definitions.begin(), definitions.end(), [&](const JsonValue& def) {
-            return def.str("type") == "third_person" &&
-                   std::find(enabledIds.begin(), enabledIds.end(), def.str("id")) != enabledIds.end();
-        });
+        const auto selected_type = [&](const char* type) {
+            return std::any_of(definitions.begin(), definitions.end(), [&](const JsonValue& def) {
+                return def.str("type") == type &&
+                       std::find(enabledIds.begin(), enabledIds.end(), def.str("id")) != enabledIds.end();
+            });
+        };
+        const bool keyboardCandidate = selected_type("keyboard_layout");
+        const bool thirdPersonCandidate = selected_type("third_person");
+        const bool headBobCandidate = selected_type("zero_head_bob");
         if (unarmedScaleExponent < -1 || unarmedScaleExponent > 2) {
             fatalError = "Invalid Unarmed reticle scale.";
             return false;
@@ -460,14 +461,17 @@ namespace patcher {
         const bool reticleCandidate = loadRenderer || unarmedScaleExponent != 0 || spreadSpeed != 0.0f;
         uint64_t liveAddress = 0, unarmedTextureSlot = 0;
         crosshair::LiveSession liveSession;
-        const bool installAtLoad = keyboardCandidate || reticleCandidate || thirdPersonCandidate;
-        const std::string loadPatch = keyboardCandidate
-            ? (reticleCandidate || thirdPersonCandidate ? "Game patches" : "Keyboard layout patch")
-            : (thirdPersonCandidate ? (reticleCandidate ? "Game patches" : "Better third person") : "Crosshair");
+        const int loadPatchCount = keyboardCandidate + reticleCandidate + thirdPersonCandidate + headBobCandidate;
+        const bool installAtLoad = loadPatchCount != 0;
+        const std::string loadPatch = loadPatchCount > 1 ? "Game patches" :
+            keyboardCandidate ? "Keyboard layout patch" : thirdPersonCandidate ? "Better third person" :
+            headBobCandidate ? "Fix zero head bob" : "Crosshair";
         crosshairfallback::Payload reticlePayload;
         crosshairfallback::Payload overlayPayload;
         crosshairfallback::Payload thirdPersonPayload;
+        crosshairfallback::Payload headBobPayload;
         thirdperson::InitRequest thirdPersonRequest;
+        headbob::InitRequest headBobRequest;
         thirdperson::LiveSession viewSession;
         if (thirdPersonCandidate && viewSettings) {
             if (!thirdperson::valid_settings(*viewSettings)) {
@@ -510,6 +514,10 @@ namespace patcher {
         if (loadRenderer && !reticlePayload.verify(fatalError)) return false;
         if (thirdPersonCandidate && !thirdPersonPayload.verify(fatalError, thirdperson::initExport)) {
             fatalError = "Better third person: " + fatalError;
+            return false;
+        }
+        if (headBobCandidate && !headBobPayload.verify(fatalError, headbob::initExport)) {
+            fatalError = "Fix zero head bob: " + fatalError;
             return false;
         }
         if (overlayOptions) {
@@ -557,6 +565,10 @@ namespace patcher {
             overlayRequest.status = pages.status;
             overlayRequest.requests = pages.requests;
         }
+        if (ok && headBobCandidate) {
+            headBobRequest.engine = gameBase;
+            ok = headbob::install(pi.hProcess, engineFile.value, gameBase, headBobRequest.slot, fatalError);
+        }
 
         if (ok && live && !liveSession.map(pi.hProcess, *crosshairOptions->initial, liveAddress, fatalError)) {
             log_line(log, fatalError, true);
@@ -581,8 +593,8 @@ namespace patcher {
                 if (!apply_cursor_stub(pi.hProcess, def, gameBase, log)) { ok = false; break; }
             } else if (type == "memory") {
                 deferred.push_back(&def);
-            } else if (type == "keyboard_layout" || type == "third_person") {
-                // Installed below at the loader's pre-initialization debug stop.
+            } else if (type == "keyboard_layout" || type == "third_person" || type == "zero_head_bob") {
+                // Verified startup patches are installed outside this loop.
             } else {
                 log_line(log, "Unknown patch type: " + type, true);
                 ok = false;
@@ -616,6 +628,7 @@ namespace patcher {
                     return false;
                 }
                 reticleGameBase = xrBase;
+                headBobRequest.game = xrBase;
                 if (!crosshairresize::install_options(pi.hProcess, startupGameFile.value, xrBase,
                         unarmedScaleExponent, liveAddress, texture != nullptr, unarmedTextureSlot, error))
                     return false;
@@ -660,18 +673,24 @@ namespace patcher {
                 if (live) log_line(log, "Crosshair: live Armed profile and Unarmed scale enabled.");
                 if (texture) log_line(log, "Unarmed reticle: exported DDS loaded for the native quad.");
             }
-            if (thirdPersonCandidate) {
-                if (!thirdPersonPayload.start_third_person(pi.hProcess, thirdPersonRequest, fatalError)) {
-                    fatalError = "Better third person: " + fatalError;
-                    log_line(log, fatalError, true);
-                    TerminateProcess(pi.hProcess, 1);
-                    WaitForSingleObject(pi.hProcess, 5000);
-                    CloseHandle(pi.hThread);
-                    CloseHandle(pi.hProcess);
-                    return false;
-                }
-                log_line(log, "Better third person: shoulder camera and native ADS relays verified.");
+            const char* failedCameraPatch = nullptr;
+            if (thirdPersonCandidate && !thirdPersonPayload.start_third_person(pi.hProcess, thirdPersonRequest, fatalError))
+                failedCameraPatch = "Better third person";
+            else if (headBobCandidate && !headBobPayload.start_head_bob(pi.hProcess, headBobRequest, fatalError))
+                failedCameraPatch = "Fix zero head bob";
+            if (failedCameraPatch) {
+                fatalError = std::string(failedCameraPatch) + ": " + fatalError;
+                log_line(log, fatalError, true);
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 5000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return false;
             }
+            if (thirdPersonCandidate)
+                log_line(log, "Better third person: shoulder camera and native ADS relays verified.");
+            if (headBobCandidate)
+                log_line(log, "Fix zero head bob: verified first-person camera relay.");
             log_line(log, "Startup debugger detached.");
         } else if (ResumeThread(pi.hThread) == (DWORD)-1) {
             DWORD error = GetLastError();
