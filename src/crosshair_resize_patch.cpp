@@ -108,18 +108,19 @@ uint64_t prepare_relay(HANDLE process, uint64_t callNext, const uint8_t* code, s
     return address;
 }
 
-template<size_t Size>
+template<size_t Size, size_t SuffixSize = 0>
 bool install_code(HANDLE process, uint64_t gameBase, uint32_t siteRva,
                   const std::array<uint8_t,Size>& preimage, const uint8_t* code, size_t codeSize,
-                  size_t slotOffset, uint64_t& slot, std::string& error) {
-    static_assert(Size >= 5);
+                  size_t slotOffset, uint64_t& slot, std::string& error,
+                  const std::array<uint8_t, SuffixSize>& suffix = {}) {
+    static_assert(Size >= 5 + SuffixSize);
     const uint64_t site = gameBase + siteRva;
     if (!read_matches(process, site, preimage.data(), preimage.size())) {
         error = "Crosshair: renderer site does not match its verified instruction.";
         return false;
     }
 
-    const unsigned callOffset = slotOffset ? Size - 5 : 0;
+    const unsigned callOffset = slotOffset ? Size - 5 - SuffixSize : 0;
     const auto callNext = site + callOffset + 5;
     const auto address = prepare_relay(process, callNext, code, codeSize, slotOffset, error);
     if (!address) return false;
@@ -129,6 +130,7 @@ bool install_code(HANDLE process, uint64_t gameBase, uint32_t siteRva,
     patch[callOffset] = 0xe8;
     const auto relative = static_cast<int32_t>(static_cast<int64_t>(address) - static_cast<int64_t>(callNext));
     std::memcpy(patch.data() + callOffset + 1, &relative, sizeof(relative));
+    if constexpr (SuffixSize) std::copy(suffix.begin(), suffix.end(), patch.begin() + callOffset + 5);
     if (!replace_code(process, gameBase, site, preimage.data(), patch.data(), patch.size())) {
         // A partial write may already reference the leaf. The loader callback
         // must terminate the stopped process without releasing this allocation.
@@ -229,6 +231,21 @@ auto headlamp_camera_relay(unsigned page) {
     return code;
 }
 
+auto pickup_camera_relay(unsigned page) {
+    std::array<uint8_t, 25> code{
+        0x4c,0x8b,0x1d,0,0,0,0,  // mov r11,[rip+slot]
+        0x4d,0x85,0xdb,          // test r11,r11
+        0x74,0x06,               // jz stock
+        0x48,0x8b,0xc8,          // mov rcx,rax (actor)
+        0x41,0xff,0xe3,          // jmp r11
+        0x8b,0x80,0xa0,0x07,0,0, // stock: mov eax,[rax+7a0h]
+        0xc3                     // ret
+    };
+    const auto relative = static_cast<int32_t>(page) - 7;
+    std::memcpy(code.data() + 3, &relative, sizeof(relative));
+    return code;
+}
+
 auto stock_call(uint32_t site, uint32_t target) {
     std::array<uint8_t, 5> call{0xe8};
     const auto displacement = static_cast<int32_t>(target) - static_cast<int32_t>(site + call.size());
@@ -278,7 +295,8 @@ bool install(HANDLE process, HANDLE file, uint64_t base, Slots& slots, std::stri
         {0x828c9d, 0x39}, {0x7f8487, 0x37}, {0x82e0af, 0x58}, {0x828f17, 0x49},
         {0xb627e0, 0x28b}, {0xb62a70, 0x140}, {hudHitRva, 0x12}, {fireParamsRva, 0x261},
         {0x800fe2, 0x61}, {0x82c236, 0x3c}, {0x82e3b8, 0x1b},
-        {0x8fcbc2, 0x12f}
+        {0x8fcbc2, 0x12f}, {0x808160, 0xb51}, {canPickItemRva, 0x331},
+        {actorUseRva, 0x1f}, {pickupModeOnRva, 0x12}
     };
     for (const auto& span : spans) {
         if (!verify_renderer(process, file, base, span.start, span.start - 0xc00, span.size)) {
@@ -296,8 +314,8 @@ bool install(HANDLE process, HANDLE file, uint64_t base, Slots& slots, std::stri
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     const unsigned page = system.dwPageSize;
-    const auto publish = [&](Slot slot, uint32_t site, const auto& original, const auto& code) {
-        if (install_code(process, base, site, original, code.data(), code.size(), page, slots[slot], error))
+    const auto publish = [&](Slot slot, uint32_t site, const auto& original, const auto& code, const auto&... suffix) {
+        if (install_code(process, base, site, original, code.data(), code.size(), page, slots[slot], error, suffix...))
             return true;
         error = "Better third person: camera relay publication failed (" + error + ")";
         return false;
@@ -325,6 +343,10 @@ bool install(HANDLE process, HANDLE file, uint64_t base, Slots& slots, std::stri
     // cam_FirstEye() with RAX == 0 before applying native inertia.
     constexpr std::array<uint8_t, 8> headlampCameraLoad{0x48,0x8b,0x84,0x01,0x88,0x07,0,0};
     const auto headlampRelay = headlamp_camera_relay(page);
+    // Replace CMP [RAX+7A0h],0 with a call returning the mode to test.
+    // The following conditional branch and the original camera stay intact.
+    constexpr std::array<uint8_t, 7> pickupModeCompare{0x83,0xb8,0xa0,0x07,0,0,0};
+    constexpr std::array<uint8_t, 2> testMode{0x85,0xc0};
     // Load the actor alongside the original HUD argument. The scheduled
     // callback's native receiver is the subobject at actor+0x58.
     const auto publishHit = [&](Slot slot, uint32_t call, const std::array<uint8_t, 8>& loadHud,
@@ -354,7 +376,10 @@ bool install(HANDLE process, HANDLE file, uint64_t base, Slots& slots, std::stri
         publish(ActorUse, actorUseSite, stock_call(actorUseSite, actorUseRva), direct_relay(page, base + actorUseRva)) &&
         install_fire_params(process, base, page, slots[FireParams], error) &&
         publish(HeadlampYawCamera, headlampYawCameraSite, headlampCameraLoad, headlampRelay) &&
-        publish(HeadlampPitchCamera, headlampPitchCameraSite, headlampCameraLoad, headlampRelay);
+        publish(HeadlampPitchCamera, headlampPitchCameraSite, headlampCameraLoad, headlampRelay) &&
+        publish(PickupCamera, pickupCameraSite, pickupModeCompare, pickup_camera_relay(page), testMode) &&
+        publish(PickupReach, pickupReachSite, stock_call(pickupReachSite, canPickItemRva),
+                direct_relay(page, base + canPickItemRva));
 }
 } // namespace thirdperson
 

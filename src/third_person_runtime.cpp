@@ -14,6 +14,7 @@ using namespace thirdperson;
 constexpr unsigned playerRva = 0xd453c0, standardActorTable = 0xbd7cc0;
 constexpr unsigned lookTable = 0xbd3a40, eyeTable = 0xbd3990;
 constexpr unsigned cameraArray = 0x788, cameraMode = 0x7a0;
+constexpr unsigned clampPitch = 0x14, pitchLimits = 0x38;
 constexpr unsigned actorHolder = 0x720, actorCondition = 0x278;
 constexpr unsigned levelRva = 0x14b3b0, deviceRva = 0x14b4e0;
 constexpr unsigned rayPickRva = 0x8c600;
@@ -22,6 +23,7 @@ constexpr unsigned hudOffset = 0x1f8, hudTable = 0xc51ad0;
 constexpr unsigned hudHitOffset = 0x58, hudResultsOffset = 0x68;
 constexpr unsigned lookedAtObject = 0x7f0, externalInputHandler = 0xc18;
 constexpr unsigned collisionSpace = 0x138, deviceFrame = 0xf8;
+constexpr float chasePitchLimit = 89.9f * 0.017453292519943295f;
 
 std::atomic<uintptr_t> gameBase{0};
 uintptr_t engineBase = 0;
@@ -159,8 +161,8 @@ void change_camera(uintptr_t base, uintptr_t actor, CameraMode from, CameraMode 
     const float pitch = read<float>(source, 0x20);
     function<Set>(base, setCameraRva)(actor, to);
     if (std::isfinite(pitch) && (read<uint32_t>(source, 0x28) & 1) == (read<uint32_t>(target, 0x28) & 1)) {
-        const float low = read<float>(target, 0x38), high = read<float>(target, 0x3c);
-        if (!read<int>(target, 0x14)) write(target, 0x20, pitch);
+        const auto [low, high] = read<std::array<float, 2>>(target, pitchLimits);
+        if (!read<int>(target, clampPitch)) write(target, 0x20, pitch);
         else if (std::isfinite(low) && std::isfinite(high) && low <= high)
             write(target, 0x20, std::clamp(pitch, low, high));
     }
@@ -222,6 +224,11 @@ float actor_fov(uintptr_t actor) {
     const auto base = gameBase.load(std::memory_order_acquire);
     const auto level = view_level(base, actor);
     if (level && valid_cameras(base, actor)) {
+        // Keep the native input clamp and stop just short of vertical to
+        // prevent the view from flipping. Set it before any ADS return.
+        const auto chase = camera(actor, Chase);
+        write(chase, pitchLimits, std::array<float, 2>{-chasePitchLimit, chasePitchLimit});
+        if (!read<int>(chase, clampPitch)) write(chase, clampPitch, 1);
         const auto id = read<unsigned>(actor, 0xd8) & 0xffff;
         if (state.actor != actor || state.level != level || state.id != id) {
             state = {};
@@ -427,6 +434,29 @@ const Hit* get_interaction_hit(uintptr_t hud, uintptr_t actor) {
     return &result;
 }
 
+int pickup_camera_mode(uintptr_t actor) {
+    const int mode = read<int>(actor, cameraMode);
+    if (mode != Chase) return mode;
+    const auto base = gameBase.load(std::memory_order_acquire);
+    const auto level = chase_level(base, actor);
+    // Admit the local chase view to the stock selector. Its calculations
+    // still read the real camera mode and its native reach is actor-relative.
+    return level && interactive(base, level) ? FirstEye : mode;
+}
+
+int can_pick_item(uintptr_t actor, uintptr_t frustum, const Vec* from, uintptr_t object) {
+    using CanPick = int(*)(uintptr_t, uintptr_t, const Vec*, uintptr_t);
+    const auto base = gameBase.load(std::memory_order_acquire);
+    const auto native = function<CanPick>(base, canPickItemRva);
+    const int visible = native(actor, frustum, from, object);
+    if (!visible || read<int>(actor, cameraMode) != Chase) return visible;
+    if (!chase_level(base, actor)) return 0;
+    // A shoulder can see around a wall the player cannot reach through.
+    // Repeat the game's visibility test to the same item from the player.
+    const auto eye = read<Vec>(camera(actor, FirstEye), 0x54);
+    return std::isfinite(dot(eye, eye)) ? native(actor, frustum, &eye, object) : 0;
+}
+
 void actor_use(uintptr_t actor) {
     using Use = void(*)(uintptr_t);
     using Cast = uintptr_t(*)(uintptr_t);
@@ -438,7 +468,12 @@ void actor_use(uintptr_t actor) {
             const auto target = get_interaction_hit(hud, actor)->object;
             // ActorUse can invoke a scheduled target before consulting the
             // ray itself. If it changed this frame, wait for the next update.
-            if (!target || function<Cast>(base, 0x988500)(target) != cached) return;
+            if (!target || function<Cast>(base, 0x988500)(target) != cached) {
+                // Native ActorUse arms loose-item pickup before invoking the
+                // scheduled object. Skip stale Use without losing the press.
+                function<Use>(base, pickupModeOnRva)(actor);
+                return;
+            }
         }
     }
     function<Use>(base, actorUseRva)(actor);
@@ -624,7 +659,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeThirdPerson(const thirdp
         reinterpret_cast<uintptr_t>(&query_crosshair), reinterpret_cast<uintptr_t>(&get_interaction_hit),
         reinterpret_cast<uintptr_t>(&get_interaction_hit), reinterpret_cast<uintptr_t>(&actor_use),
         reinterpret_cast<uintptr_t>(&fire_params),
-        reinterpret_cast<uintptr_t>(&headlamp_camera), reinterpret_cast<uintptr_t>(&headlamp_camera)
+        reinterpret_cast<uintptr_t>(&headlamp_camera), reinterpret_cast<uintptr_t>(&headlamp_camera),
+        reinterpret_cast<uintptr_t>(&pickup_camera_mode), reinterpret_cast<uintptr_t>(&can_pick_item)
     };
     static_assert(std::size(functions) == thirdperson::SlotCount);
     for (size_t i = 0; i < std::size(functions); ++i)
