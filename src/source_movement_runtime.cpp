@@ -549,8 +549,8 @@ constexpr unsigned groundNormalY = 0x38c, wallNormalY = 0x37c;
 constexpr unsigned rawAirborne = 0x42a, cachedEnvironment = 0x4c;
 constexpr float minimumFloorNormalY = 0.70710677f;
 
-bool ordinary_hop_body(uintptr_t character) {
-    return read<int>(character, 0x1e8) == 6 && !read<uint8_t>(character, 0x430) &&
+bool ordinary_hop_body(uintptr_t character, bool priorFloorProbe = false) {
+    return read<int>(character, 0x1e8) == 6 && (priorFloorProbe || !read<uint8_t>(character, 0x430)) &&
         !read<uint8_t>(character, 0x431) && !read<uint8_t>(character, 0x418) &&
         !read<uint8_t>(character, 0x419) && !read<uint8_t>(character, 0x41e) &&
         !read<uint8_t>(character, 0x41f) && !read<uint8_t>(character, 0x422);
@@ -1001,18 +1001,56 @@ bool support_face_matches(const SupportSample& support, const MeshQueryResult& r
         std::abs(gap - support.triangle.generatedDepth) <= depthTolerance;
 }
 
+struct AirProbe {
+    uintptr_t actor = 0, character = 0, body = 0, world = 0;
+    uint64_t step = 0, launch = 0;
+    int32_t triangle = -1;
+    uint32_t surface = 0;
+};
+thread_local AirProbe precedingProbe;
+
+void remember_air_probe(uintptr_t game, uintptr_t character, const MeshQueryResult& result) {
+    if (observationOnly || !(activeFeatures & BunnyHopping)) return;
+    const auto player = controlled_player(game, 0, character);
+    if (!player || !ordinary_hop_body(character) || !read<uint8_t>(character, rawAirborne) ||
+        read<uint8_t>(character, jumpPending) || read<uint8_t>(character, contact) ||
+        read<uint8_t>(character, previousContact) || read<uint8_t>(character, groundCandidate) ||
+        read<uint8_t>(character, wallCandidate)) return;
+    const auto body = read<uintptr_t>(character, 0x170);
+    const auto world = read<uintptr_t>(game, worldRva);
+    if (!body || !world) return;
+    const auto prior = current_flight(body);
+    const auto step = read<uint64_t>(world, 0xd0);
+    if (prior.stage == JumpStage::Carrying && prior.actor == player.actor && prior.character == character &&
+        prior.world == world && step > prior.step && recent(step, prior.step, 1024) &&
+        descending_approach(game, body) && body_without_contact_effector(game, body)) {
+        precedingProbe = {player.actor, character, body, world, step, prior.step, result.triangle, result.surface};
+    }
+}
+
 bool filter_support_floor(uintptr_t game, uintptr_t character, int32_t triangle, const MeshQueryResult& result) {
     const auto& support = supportSample;
     if (observationOnly || !(activeFeatures & BunnyHopping) || triangle < 0 ||
         support.character != character || support.triangle.triangle != triangle ||
         result.triangle != triangle || support.triangle.surface != result.surface) return false;
     const auto player = controlled_player(game, support.actor, character);
-    if (!player || !ordinary_hop_body(character) || !walkable_contact(character) ||
+    if (!player || !walkable_contact(character) ||
         read<uint8_t>(character, rawAirborne)) return false;
     const auto body = read<uintptr_t>(character, 0x170);
     const auto world = read<uintptr_t>(game, worldRva);
     if (!body || !world) return false;
     const auto step = read<uint64_t>(world, 0xd0);
+    bool priorFloorProbe = false;
+    if (read<uint8_t>(character, 0x430)) {
+        const auto& probe = precedingProbe;
+        if (!read<uint8_t>(character, newContact) || read<uint8_t>(character, previousContact) ||
+            read<uint8_t>(character, jumpPending) || probe.character != character ||
+            probe.actor != player.actor || probe.body != body || probe.world != world ||
+            step <= probe.step || step - probe.step != 1 || probe.triangle != triangle ||
+            probe.surface != result.surface) return false;
+        priorFloorProbe = true;
+    }
+    if (!ordinary_hop_body(character, priorFloorProbe)) return false;
     if (!selected_support_matches(support, player, body, world, step) ||
         !body_without_contact_effector(game, body) || !support_face_matches(support, result)) return false;
     if (read<uint8_t>(character, wallCandidate) &&
@@ -1044,7 +1082,8 @@ bool filter_support_floor(uintptr_t game, uintptr_t character, int32_t triangle,
     const auto prior = current_flight(body);
     return prior.stage == JumpStage::Carrying && prior.actor == player.actor &&
         prior.character == character && prior.world == world && step > prior.step &&
-        recent(step, prior.step, 1024) && descending_approach(game, body).has_value();
+        recent(step, prior.step, 1024) && (!priorFloorProbe || prior.step == precedingProbe.launch) &&
+        descending_approach(game, body).has_value();
 }
 } // namespace
 
@@ -1062,6 +1101,8 @@ extern "C" uint8_t ObserveSourceMeshTest(const Vector* center, const Vector* sid
     if (accepted && character)
         record_mesh_hit(game, character, probe, triangle, *result, *center, *side, *forward, *halfExtents);
 #endif
+    if (accepted && character && probe == MeshProbe::StepUp && result && result->triangle == triangle)
+        remember_air_probe(game, character, *result);
     return accepted;
 }
 

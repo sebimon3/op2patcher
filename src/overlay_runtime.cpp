@@ -45,7 +45,8 @@ struct Runtime {
     bool keyboardLayoutReady = false;
     uint64_t frameAt = 0;
     uint64_t lastInspect = 0;
-    unsigned seenDevices = 0;
+    uint64_t mouseOverflowAt = 0;
+    std::array<uint64_t, 2> cleanPollAt{};
     bool disabled = false;
 };
 
@@ -93,6 +94,8 @@ bool input_open() { return runtime.input.phase() == Phase::Open; }
 
 void close_input() {
     runtime.input.request_close();
+    runtime.cleanPollAt = {};
+    runtime.mouseOverflowAt = 0;
     gameplayBlocked.store(runtime.input.phase() != Phase::Closed || runtime.pending[0].count ||
                           runtime.pending[1].count, std::memory_order_release);
     runtime.requests->panelFrame.store(0, std::memory_order_release);
@@ -134,13 +137,13 @@ HRESULT WINAPI end_scene(IDirect3DDevice9* device) noexcept {
             if (runtime.frameThread == thread) close_input();
         } else {
             try {
-                if (input_open() || !fresh(now, runtime.lastInspect, 100)) {
+                const auto previousWindow = runtime.frame.window;
+                if (input_open() || runtime.input.waiting_for_mouse(now) || !fresh(now, runtime.lastInspect, 100)) {
                     runtime.lastInspect = now;
                     if (!runtime.graphics.inspect(*device, runtime.frame)) runtime.frame = {};
                 }
                 runtime.frameAt = same_focused_window() ? now : 0;
-                if (!runtime.frameAt) {
-                    runtime.seenDevices = 0;
+                if (!runtime.frameAt || (previousWindow && previousWindow != runtime.frame.window)) {
                     close_input();
                 } else if (input_open()) {
                     runtime.requests->interactiveFrame.store(now, std::memory_order_release);
@@ -163,7 +166,7 @@ HRESULT WINAPI reset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters
     if (observe) {
         CallbackLock lock;
         runtime.frameAt = runtime.lastInspect = 0;
-        runtime.seenDevices = 0;
+        runtime.quiet.reset();
         close_input();
         runtime.graphics.invalidate_before_reset(*device);
     }
@@ -196,22 +199,24 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
     const bool focused = same_focused_window();
     const bool validBatch = SUCCEEDED(result) && *count <= capacity;
     if (!validBatch) {
-        runtime.seenDevices = 0;
         runtime.quiet.reset();
         close_input();
         return result; // Native acquire/retry and status are untouched.
     }
     const auto index = static_cast<unsigned>(source);
     const DWORD thread = GetCurrentThreadId();
-    const bool freshFrame = fresh(now, runtime.frameAt, inputTimeout);
-    if (focused && freshFrame && host_alive(now)) {
+    const bool live = focused && fresh(now, runtime.frameAt, inputTimeout) && host_alive(now);
+    if (live) {
         if (!runtime.inputThread) runtime.inputThread = thread;
         if (runtime.inputThread != thread || runtime.frameThread != thread) runtime.disabled = true;
-        if (result != DI_OK) runtime.seenDevices = 0; // DI_BUFFEROVERFLOW: do not open on this sample.
-        else runtime.seenDevices |= 1u << index;
     }
-    if (source == Device::Keyboard && !runtime.disabled && focused && freshFrame &&
-        runtime.inputThread == thread && runtime.frameThread == thread && host_alive(now)) {
+    const bool validContext = live && !runtime.disabled;
+    if (!validContext) {
+        // A later successful mouse poll must not inherit readiness or a
+        // deferred shortcut across a focus, render, or host interruption.
+        runtime.cleanPollAt = {};
+        runtime.mouseOverflowAt = 0;
+    } else if (source == Device::Keyboard && result == DI_OK) {
         // Query on the validated engine keyboard-polling thread: the remote
         // initializer thread may have a different per-thread keyboard layout.
         const HKL layout = GetKeyboardLayout(0);
@@ -220,22 +225,34 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
             runtime.keyboardLayoutReady = true;
             runtime.input.set_scan_to_vk(make_scan_to_vk(layout));
             runtime.quiet.reset();
-            runtime.seenDevices = 0;
             close_input();
         }
     }
-    const bool available = !runtime.disabled && runtime.seenDevices == 3 && result == DI_OK && focused &&
-        freshFrame && host_alive(now);
+    if (validContext) {
+        runtime.cleanPollAt[index] = result == DI_OK ? now : 0;
+        if (source == Device::Mouse)
+            runtime.mouseOverflowAt = result == DI_BUFFEROVERFLOW ? now : 0;
+    }
+    const bool keyboardReady = fresh(now, runtime.cleanPollAt[static_cast<unsigned>(Device::Keyboard)], inputTimeout);
+    const bool available = validContext && keyboardReady && result == DI_OK &&
+        fresh(now, runtime.cleanPollAt[static_cast<unsigned>(Device::Mouse)], inputTimeout);
+    const bool mouseRecovering = validContext && keyboardReady &&
+        fresh(now, runtime.mouseOverflowAt, inputTimeout) &&
+        (result == DI_OK || (source == Device::Mouse && result == DI_BUFFEROVERFLOW));
     const Phase before = runtime.input.phase();
     std::array<Event, overlay_input::kMaxInputEvents> original{};
     std::memcpy(original.data(), events, *count * sizeof(Event));
+    if (validContext && source == Device::Keyboard && result == DI_OK && *count < capacity) {
+        runtime.input.reconcile_releases(original.data(), *count,
+            [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; });
+    }
     const bool drained = !runtime.pending[0].count && !runtime.pending[1].count;
     const bool releaseReady = before == Phase::Closing && runtime.quiet.ready(source, now,
         drained && focused && result == DI_OK && all_physical_controls_up(), original.data(), *count);
     if (before != Phase::Closing) runtime.quiet.reset();
     std::array<overlay_input::RoutedEvent, overlay_input::kMaxOutputEvents> routed;
     const auto filtered = runtime.input.process(source, original.data(), *count, available, releaseReady,
-                                               routed.data(), routed.size());
+                                                routed.data(), routed.size(), now, mouseRecovering);
     if (filtered.overflow) {
         // Bounded input plus the statically sized output makes this impossible.
         runtime.disabled = true;

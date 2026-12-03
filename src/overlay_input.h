@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <array>
+#include <optional>
 
 namespace overlay_input {
 
@@ -65,6 +66,7 @@ constexpr std::size_t kMouseButtons = 8;
 constexpr std::size_t kMaxControls = kKeyboardControls + kMouseButtons;
 constexpr std::size_t kMaxOutputEvents = kMaxInputEvents + kMaxControls;
 constexpr std::uint32_t kPressed = 0x80;
+constexpr std::uint64_t kMouseRecoveryMs = 150;
 constexpr std::size_t kMaxHotkeyKeys = 8;
 using Hotkey = std::array<std::uint8_t, kMaxHotkeyKeys>;
 using ScanToVk = std::array<std::uint8_t, kKeyboardControls>;
@@ -85,7 +87,14 @@ public:
 
     Phase phase() const { return phase_; }
     bool toggle_valid() const { return hotkey_valid_; }
+    bool waiting_for_mouse(std::uint64_t now) {
+        if (deferred_open_ && (now < *deferred_open_ || now - *deferred_open_ > kMouseRecoveryMs))
+            deferred_open_.reset();
+        return deferred_open_.has_value();
+    }
     void request_close() {
+        deferred_open_.reset();
+        hotkey_armed_ = false;
         // All forwarded controls were released on opening. The caller still
         // owes any queued deliveries and must gate rearming on that drain.
         if (phase_ == Phase::Open) phase_ = Phase::Closing;
@@ -95,16 +104,37 @@ public:
         scan_to_vk_ = mapping;
         // Keep stock dispatch while closed. A scan that changed meaning
         // cannot become a new chord edge or arm while a bound key is held.
-        key_down_.fill(false);
-        for (std::size_t scan = 0; scan < scan_down_.size(); ++scan)
-            if (scan_down_[scan]) key_down_[normalize_vk(scan_to_vk_[scan])] = true;
-        hotkey_armed_ = false;
+        rebuild_logical_keys();
         request_close();
+    }
+
+    // After a clean, drained keyboard read, discard missing releases from
+    // shortcut tracking only. Real buffered events still own every key-down
+    // and the separate record of controls forwarded to the game.
+    template <typename IsDown>
+    void reconcile_releases(const Event* batch, std::size_t count, IsDown is_down) {
+        bool changed = false;
+        for (std::size_t scan = 0; scan < scan_down_.size(); ++scan) {
+            if (!scan_down_[scan]) continue;
+            const auto vk = scan_to_vk_[scan];
+            const auto logical = normalize_vk(vk);
+            if ((!is_modifier(logical) && !is_hotkey_key(logical)) || is_down(vk)) continue;
+            // Preserve the order of any actual transitions in this batch:
+            // a modifier can have been held for a chord and released after it.
+            std::size_t event = 0;
+            while (event < count && batch[event].offset != scan) ++event;
+            if (event == count) {
+                scan_down_[scan] = false;
+                changed = true;
+            }
+        }
+        if (changed) rebuild_logical_keys();
     }
 
     // `host_available` must be a fresh caller-side conjunction of host,
     // renderer/viewport, and focus health. `physical_all_up` must be sampled
-    // independently of these filtered DirectInput buffers.
+    // independently of these filtered DirectInput buffers. `mouse_recovering`
+    // means only a recent mouse overflow is preventing a fully ready poll.
     //
     // Input and output must not alias. Capacity errors leave the gate and
     // caller buffers unchanged. Synthetic releases carry their originating
@@ -112,7 +142,8 @@ public:
     // Supply kMaxOutputEvents slots for the fixed-capacity integration path.
     Result process(Device device, const Event* input, std::size_t count,
                    bool host_available, bool physical_all_up,
-                   RoutedEvent* output, std::size_t output_capacity) {
+                   RoutedEvent* output, std::size_t output_capacity,
+                   std::uint64_t now = 0, bool mouse_recovering = false) {
         Result result;
         result.phase = phase_;
         if (count > kMaxInputEvents || (count != 0 && (!input || !output))) {
@@ -132,14 +163,18 @@ public:
         }
 
         std::size_t out = 0;
-        if (!host_available) {
+        const bool can_recognize = host_available || mouse_recovering;
+        if (!can_recognize) {
+            deferred_open_.reset();
             hotkey_armed_ = false;
-            if (phase_ == Phase::Open) begin_closing(0, output, out);
         }
+        if (!host_available && phase_ == Phase::Open) begin_closing(0, output, out);
+        if (waiting_for_mouse(now) && host_available && device == Device::Mouse)
+            begin_opening(static_cast<std::uint32_t>(now), output, out);
 
         for (std::size_t i = 0; i < count; ++i) {
             const Event& event = input[i];
-            if (phase_ != Phase::Closing && host_available &&
+            if (phase_ != Phase::Closing && can_recognize &&
                 !hotkey_armed_ && hotkey_released())
                 hotkey_armed_ = true;
             if (device == Device::Keyboard) {
@@ -147,26 +182,34 @@ public:
                 const auto vk = offset < scan_to_vk_.size() ? scan_to_vk_[offset] : 0;
                 const bool down = (event.data & kPressed) != 0;
                 const bool was_down = offset < kKeyboardControls && scan_down_[offset];
+                const bool edge = down && !was_down;
                 if (offset < kKeyboardControls) scan_down_[offset] = down;
                 if (vk) {
+                    if (edge) consumed_shortcut_[offset] = false;
                     const auto logical = normalize_vk(vk);
                     if (logical) {
                         if (down) key_down_[logical] = true;
                         else key_down_[logical] = any_scan_for_vk_down(logical);
-                        const bool edge = down && !was_down;
                         const bool shortcut = edge && hotkey_valid_ && hotkey_armed_ &&
-                            host_available && is_hotkey_key(logical) && matches_hotkey();
+                            can_recognize && is_hotkey_key(logical) && matches_hotkey();
                         if (phase_ == Phase::Open && (shortcut || (edge && logical == 0x1b))) {
                             begin_closing(event.timestamp, output, out);
                         } else if (phase_ == Phase::Closed && shortcut) {
-                            phase_ = Phase::Open;
-                            hotkey_armed_ = false;
-                            // Earlier chord-prefix events already reached the
-                            // game. Stop their held state; past actions cannot
-                            // be rolled back.
-                            release_forwarded(event.timestamp, output, out);
+                            if (host_available && !deferred_open_) {
+                                begin_opening(event.timestamp, output, out);
+                            } else {
+                                if (!deferred_open_) deferred_open_ = now;
+                                hotkey_armed_ = false;
+                                consumed_shortcut_[offset] = true;
+                            }
                         }
                     }
+                }
+                if (offset < kKeyboardControls && consumed_shortcut_[offset]) {
+                    // Consume the trigger and its repeats/up even while the
+                    // request waits. Still release a hold the game already saw.
+                    if (!down) consumed_shortcut_[offset] = false;
+                    if (down || !keys_[offset].down) continue;
                 }
             }
 
@@ -179,6 +222,7 @@ public:
         if (phase_ == Phase::Closing && physical_all_up) {
             scan_down_.fill(false);
             key_down_.fill(false);
+            consumed_shortcut_.fill(false);
             hotkey_armed_ = false;
             phase_ = Phase::Closed;
         }
@@ -204,6 +248,16 @@ private:
         }
     }
 
+    static bool is_modifier(std::uint8_t vk) {
+        return vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0x5b || vk == 0x5c;
+    }
+
+    void rebuild_logical_keys() {
+        key_down_.fill(false);
+        for (std::size_t scan = 0; scan < scan_down_.size(); ++scan)
+            if (scan_down_[scan]) key_down_[normalize_vk(scan_to_vk_[scan])] = true;
+    }
+
     static bool valid_hotkey(const Hotkey& hotkey) {
         bool padding = false;
         std::uint8_t previous = 0;
@@ -224,14 +278,8 @@ private:
     }
 
     bool matches_hotkey() const {
-        bool has_extra_modifier = false;
-        for (std::size_t i = 0; i < key_down_.size(); ++i) {
-            if (!key_down_[i]) continue;
-            if ((i == 0x10 || i == 0x11 || i == 0x12 || i == 0x5b || i == 0x5c) &&
-                !is_hotkey_key(static_cast<std::uint8_t>(i)))
-                has_extra_modifier = true;
-        }
-        if (has_extra_modifier) return false;
+        for (const auto vk : {0x10, 0x11, 0x12, 0x5b, 0x5c})
+            if (key_down_[vk] && !is_hotkey_key(static_cast<std::uint8_t>(vk))) return false;
         for (auto key : hotkey_) {
             if (!key) break;
             if (!key_down_[normalize_vk(key)]) return false;
@@ -326,13 +374,23 @@ private:
         }
     }
 
+    void begin_opening(std::uint32_t timestamp, RoutedEvent* output, std::size_t& out) {
+        phase_ = Phase::Open;
+        deferred_open_.reset();
+        hotkey_armed_ = false;
+        // Chord-prefix events can already have reached the game.
+        release_forwarded(timestamp, output, out);
+    }
+
     Hotkey hotkey_{};
     ScanToVk scan_to_vk_{};
     bool hotkey_valid_ = false;
     Phase phase_ = Phase::Closed;
     std::array<bool, 256> key_down_{};
     std::array<bool, kKeyboardControls> scan_down_{};
+    std::array<bool, kKeyboardControls> consumed_shortcut_{};
     bool hotkey_armed_ = false;
+    std::optional<std::uint64_t> deferred_open_;
     std::uint64_t next_order_ = 0;
     std::size_t active_count_ = 0;
     Held keys_[kKeyboardControls]{};
