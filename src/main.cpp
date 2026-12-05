@@ -34,6 +34,8 @@
 #include "source_movement.h"
 #include "source_movement_math.h"
 #include "overlay_session.h"
+#include "artifact_decay_config.h"
+#include "artifact_decay_ui.h"
 #include "third_person_config.h"
 #include "third_person_live_session.h"
 #include "third_person_ui.h"
@@ -79,6 +81,7 @@ static autowalk::Controller g_autowalk;
 static fov::Settings g_fovOpts;
 static autowalk::Settings g_autowalkOpts;
 static float g_sourceAirAcceleration = sourcemovement::airAcceleration;
+static artifactdecay::Options g_artifactDecayOptions;
 static crosshair::Settings g_crosshairOpts;
 static thirdperson::Settings g_viewSettings;
 static thirdperson::LiveSession g_viewLive;
@@ -190,6 +193,7 @@ static uint32_t overlay_patch(const std::string& id) {
     if (id == "cursor_clip") return overlay::CursorClip;
     if (id == "windows_keyboard_layout") return overlay::WindowsLayout;
     if (id == headbob::patchId) return overlay::ZeroHeadBob;
+    if (id == artifactdecay::patchId) return overlay::ArtifactDecay;
     if (id == sourcemovement::patchId) return overlay::SourceAirStrafing;
     if (id == sourcemovement::hopPatchId) return overlay::SourceBunnyHopping;
     if (id == sourcemovement::holdPatchId) return overlay::SourceHoldToHop;
@@ -306,6 +310,7 @@ static void load_autowalk_config(const JsonValue* value) {
 
 static void load_config() {
     g_sourceAirAcceleration = sourcemovement::airAcceleration;
+    g_artifactDecayOptions = {};
     std::string text = read_file(join_path(app_dir(), "config.json"));
     JsonValue root;
     std::string err;
@@ -350,6 +355,7 @@ static void load_config() {
     crosshair::load_settings_from_document(&root, g_crosshairOpts, g_crosshairWarning);
     load_overlay_binding(root);
     g_viewSettings = thirdperson::load_settings(root.find("view"));
+    g_artifactDecayOptions = artifactdecay::load_options(root.find("artifactDecay"));
     if (const auto* movement = root.find("movement")) {
         const auto* acceleration = movement->find("airAcceleration");
         if (acceleration && acceleration->type == JsonValue::Number &&
@@ -375,6 +381,7 @@ static bool save_config() {
     out += "  \"autowalk\": " + autowalk::settings_json(g_autowalkOpts) + ",\n";
     out += "  \"fov\": " + fov::settings_json(g_fovOpts) + ",\n";
     out += "  \"view\": " + thirdperson::settings_json(g_viewSettings) + ",\n";
+    out += "  \"artifactDecay\": " + artifactdecay::options_json(g_artifactDecayOptions) + ",\n";
     char acceleration[32];
     const auto formatted = std::to_chars(acceleration, acceleration + sizeof(acceleration), g_sourceAirAcceleration);
     out += "  \"movement\": {\"airAcceleration\": ";
@@ -417,6 +424,20 @@ static overlay::Result commit_patch_selection(size_t index, bool enabled) {
     g_app.enabled[index] = enabled;
     if (save_config()) return Result::Ok;
     g_app.enabled[index] = previous;
+    return Result::SaveFailed;
+}
+
+static overlay::Result commit_artifact_decay_options(const artifactdecay::Options& options) {
+    using overlay::Result;
+    if (overlay_patch_index(overlay::ArtifactDecay) >= g_app.enabled.size() ||
+        options.countdown > artifactdecay::Countdown::WhilePending)
+        return Result::Invalid;
+    const auto previous = g_artifactDecayOptions;
+    if (artifactdecay::encode_options(previous) == artifactdecay::encode_options(options))
+        return Result::Ok;
+    g_artifactDecayOptions = options;
+    if (save_config()) return Result::Ok;
+    g_artifactDecayOptions = previous;
     return Result::SaveFailed;
 }
 
@@ -1004,6 +1025,38 @@ static void render_others_tab() {
     ImGui::EndDisabled();
     ImGui::PopID();
     if (!g_overlayWarning.empty()) text_colored_wrapped(TEXT_WARNING, g_overlayWarning.c_str());
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Artifact decay");
+    const size_t decayIndex = overlay_patch_index(overlay::ArtifactDecay);
+    const bool available = decayIndex < g_app.enabled.size();
+    const bool running = (g_overlayRunningPatches & overlay::ArtifactDecay) != 0;
+    bool enabled = available && g_app.enabled[decayIndex];
+    ImGui::BeginDisabled(!available);
+    if (ImGui::Checkbox("Enable artifact decay readout##artifact_decay_master", &enabled)) {
+        const auto result = commit_patch_selection(decayIndex, enabled);
+        if (result == overlay::Result::Ok) set_status("Artifact decay saved for next launch.");
+        else set_status("Could not save artifact decay setting.", true);
+    }
+    ImGui::EndDisabled();
+    if (!available) {
+        text_colored_wrapped(TEXT_WARNING, "Artifact decay is unavailable in patches.json.");
+    } else {
+        ImGui::SameLine();
+        ImGui::TextColored(running ? TEXT_SUCCESS : TEXT_MUTED, "This game: %s", running ? "On" : "Off");
+        ImGui::SameLine();
+        ImGui::TextColored(enabled != running ? TEXT_WARNING : TEXT_MUTED, "Next launch: %s",
+                           enabled ? "On" : "Off");
+    }
+    text_disabled_wrapped("Assign the overlay hotkey above before launching. HUD settings apply immediately when the readout is active.");
+
+    ImGui::SeparatorText("Artifact decay HUD");
+    auto options = g_artifactDecayOptions;
+    if (artifactdecay::ui::draw_options(options)) {
+        const auto result = commit_artifact_decay_options(options);
+        if (result == overlay::Result::Ok) set_status("Artifact decay HUD settings saved.");
+        else set_status("Could not save artifact decay HUD settings.", true);
+    }
 }
 
 static ImU32 crosshair_imgui_color(const crosshair::Color& color) {
@@ -1438,6 +1491,7 @@ static void render_patch_row(size_t index, const std::string& name, const std::s
 
 static bool is_listed_patch(size_t index, size_t viewPatch) {
     return index != viewPatch &&
+        !(overlay_patch(g_app.definitions[index].str("id")) & overlay::ArtifactDecay) &&
         !(overlay_patch(g_app.definitions[index].str("id")) & sourceMovementPatches);
 }
 
@@ -1645,7 +1699,7 @@ static overlay::Result set_overlay_patch(uint32_t argument) {
     const auto bit = argument >> 1;
     if (bit != overlay::FocusPause && bit != overlay::CursorClip && bit != overlay::WindowsLayout &&
         bit != overlay::ZeroHeadBob && bit != overlay::SourceAirStrafing && bit != overlay::SourceBunnyHopping &&
-        bit != overlay::SourceHoldToHop)
+        bit != overlay::SourceHoldToHop && bit != overlay::ArtifactDecay)
         return Result::Invalid;
     return commit_patch_selection(overlay_patch_index(bit), (argument & 1u) != 0);
 }
@@ -1695,6 +1749,10 @@ static overlay::Result apply_overlay_edit(const overlay::Edit& edit) {
     switch (edit.action) {
     case Action::SetPatch:
         return set_overlay_patch(edit.argument);
+    case Action::SetArtifactDecayOptions:
+        return artifactdecay::valid_options(edit.argument)
+            ? commit_artifact_decay_options(artifactdecay::decode_options(edit.argument))
+            : Result::Invalid;
     case Action::SetAirAcceleration:
         return edit.argument == 0 ? commit_air_acceleration(edit.degrees) : Result::Invalid;
     case Action::SetView:
@@ -1791,6 +1849,7 @@ static overlay::View overlay_view() {
                     g_crosshairOpts.spreadSpeed};
     view.camera = g_viewSettings;
     view.airAcceleration = g_sourceAirAcceleration;
+    view.decayOptions = artifactdecay::encode_options(g_artifactDecayOptions);
     return view;
 }
 

@@ -6,7 +6,7 @@
 namespace overlay {
 
 inline constexpr char initExport[] = "InitializeOverlayPrototype";
-inline constexpr uint32_t version = 7;
+inline constexpr uint32_t version = 9;
 inline constexpr uint32_t initialized = 0x4f50324f; // OP2O
 
 enum Slot { EndScene, Reset, ResetRetry, Keyboard, KeyboardRetry, Mouse, MouseRetry, SlotCount };
@@ -19,7 +19,10 @@ struct InitRequest {
     uint64_t status = 0;
     uint64_t requests = 0;
     Slots slots{};
+    uint64_t decayGame = 0;
+    uint64_t decayLua = 0;
+    uint64_t decaySlot = 0;
 };
-static_assert(sizeof(InitRequest) == 88);
+static_assert(sizeof(InitRequest) == 112);
 
 } // namespace overlay

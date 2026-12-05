@@ -1,4 +1,5 @@
 #include "crosshair_resize_patch.h"
+#include "artifact_decay.h"
 #include "crosshair_armed_relation.h"
 #include "crosshair_armed_frame.h"
 #include "crosshair_fallback_protocol.h"
@@ -280,6 +281,25 @@ auto stock_call(uint32_t site, uint32_t target) {
     return call;
 }
 } // namespace
+
+namespace overlay {
+bool install_decay(HANDLE child, HANDLE file, uint64_t game, uint64_t& slot, std::string& error) {
+    constexpr uint32_t binderProxy = 0x1ea7a0;
+    constexpr uint32_t updateWrapper = 0x767ea0;
+    constexpr std::array<uint8_t, 6> call{0xff, 0x15, 0xe1, 0xeb, 0x99, 0};
+    slot = 0;
+    if (!verify_renderer(child, file, game, binderProxy, binderProxy - 0xc00, 0xe7) ||
+        !verify_renderer(child, file, game, updateWrapper, updateWrapper - 0xc00, 0x61)) {
+        error = "Artifact decay: the script binder differs from the verified DLL.";
+        return false;
+    }
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto relay = imported_relay(system.dwPageSize, game + artifactdecay::binderImport);
+    return install_code(child, game, artifactdecay::binderCall, call, relay.data(), relay.size(),
+                        system.dwPageSize, slot, error);
+}
+} // namespace overlay
 
 namespace sourcemovement {
 bool install(HANDLE child, HANDLE file, uint64_t game, uint32_t features, Slots& slots, std::string& error) {

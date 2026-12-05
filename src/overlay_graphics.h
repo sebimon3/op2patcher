@@ -21,7 +21,9 @@ public:
     // Only the engine's frame thread may call these functions.
     bool inspect(IDirect3DDevice9& device, Frame& frame);
     bool draw(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
-              const Status& status, Requests& requests);
+              const Status& status, Requests& requests, const artifactdecay::Sample& decay = {});
+    void draw_decay_hud(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
+                        const artifactdecay::Hud& hud);
     void motion(float dx, float dy, const Frame& frame);
     void button(unsigned index, bool down);
     void wheel(float delta);
@@ -32,6 +34,7 @@ public:
 
 private:
     bool init(IDirect3DDevice9& device);
+    void prepare_frame(const Frame& frame, uint64_t now);
     Panel panel_;
     ImGuiContext* context_ = nullptr;
     IDirect3DDevice9* device_ = nullptr;

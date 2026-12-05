@@ -65,6 +65,12 @@
     "type": "zero_head_bob"
   },
   {
+    "id": "artifact_decay_readout",
+    "name": "Artifact decay readout",
+    "description": "Shows when you are inside a decay restrictor, even if it schedules no check. The overlay shows the next check in game time. Requires an overlay hotkey. Applies next launch to the supported game build.",
+    "type": "artifact_decay_readout"
+  },
+  {
     "id": "source_air_strafing",
     "name": "Source air strafing (experimental)",
     "description": "Replaces clear-air steering with Source-style air acceleration. Turn with A/D in midair to build speed. Applies next launch in the supported single-player game.",

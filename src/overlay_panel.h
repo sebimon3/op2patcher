@@ -1,6 +1,7 @@
 #pragma once
 
 #include "overlay_state.h"
+#include "artifact_decay.h"
 
 #include <cstdint>
 
@@ -9,7 +10,7 @@ namespace overlay {
 class Panel {
 public:
     // Called after ImGui::NewFrame; returns true if the player requests close.
-    bool draw(const Status& status, Requests& requests);
+    bool draw(const Status& status, Requests& requests, const artifactdecay::Sample& decay = {});
     void close() noexcept;
 
 private:
@@ -17,6 +18,7 @@ private:
     void preview(const Edit& edit);
     void edit_fov_slider(bool changed, float degrees);
     void draw_patches(bool busy);
+    void draw_others(bool busy, const artifactdecay::Sample& decay);
     void draw_patch_states(bool busy, bool movement);
     void draw_fov(bool busy);
     void draw_crosshair(bool busy);
@@ -35,6 +37,7 @@ private:
     FovOptions fovDraft_{};
     ReticleOptions reticleDraft_{};
     thirdperson::Settings cameraDraft_{};
+    artifactdecay::Options decayDraft_{};
     float airAccelerationDraft_ = sourcemovement::airAcceleration;
     uint32_t savedPatchesDraft_ = 0;
     bool haveView_ = false;
@@ -42,6 +45,7 @@ private:
     bool reticleDirty_ = false;
     bool cameraDirty_ = false;
     bool patchesDirty_ = false;
+    bool decayDirty_ = false;
     bool airAccelerationEditing_ = false;
     bool appearanceDirty_ = false;
     bool overwriteConfirm_ = false;

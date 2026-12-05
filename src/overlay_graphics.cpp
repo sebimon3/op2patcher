@@ -4,6 +4,7 @@
 #include "style.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace overlay {
 namespace {
@@ -62,28 +63,79 @@ bool Graphics::init(IDirect3DDevice9& device) {
     return true;
 }
 
-bool Graphics::draw(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
-                    const Status& status, Requests& requests) {
-    if (!init(device)) return false;
-    ContextScope scope(context_);
+void Graphics::prepare_frame(const Frame& frame, uint64_t now) {
     auto& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(static_cast<float>(frame.width), static_cast<float>(frame.height));
     io.DeltaTime = lastFrame_ && now > lastFrame_
         ? std::min(static_cast<float>(now - lastFrame_) / 1000.0f, 0.1f) : 1.0f / 60.0f;
     lastFrame_ = now;
+    ImGui_ImplDX9_NewFrame();
+}
+
+bool Graphics::draw(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
+                    const Status& status, Requests& requests, const artifactdecay::Sample& decay) {
+    if (!init(device)) return false;
+    ContextScope scope(context_);
+    prepare_frame(frame, now);
+    auto& io = ImGui::GetIO();
+    io.MouseDrawCursor = true;
     if (!active_) {
         active_ = true;
         x_ = io.DisplaySize.x * .5f;
         y_ = io.DisplaySize.y * .5f;
     }
     io.AddMousePosEvent(x_, y_);
-    ImGui_ImplDX9_NewFrame();
     ImGui::NewFrame();
-    const bool stayOpen = !panel_.draw(status, requests);
+    const bool stayOpen = !panel_.draw(status, requests, decay);
     ImGui::Render();
     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
     if (!stayOpen) close();
     return stayOpen;
+}
+
+void Graphics::draw_decay_hud(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
+                              const artifactdecay::Hud& hud) {
+    if (!hud) return;
+    if (!init(device)) return;
+    ContextScope scope(context_);
+    prepare_frame(frame, now);
+    ImGui::GetIO().MouseDrawCursor = false;
+    ImGui::NewFrame();
+
+    char countdown[80]{};
+    if (hud.countdown && hud.remainingMs) {
+        const auto seconds = static_cast<unsigned long long>((hud.remainingMs + 999) / 1000);
+        std::snprintf(countdown, sizeof(countdown), "Decay check in %llu:%02llu (game time)",
+                      seconds / 60, seconds % 60);
+    } else if (hud.countdown) {
+        std::snprintf(countdown, sizeof(countdown), "Decay check due");
+    }
+
+    const struct { const char* text; bool highlight; } rows[] = {
+        {hud.scheduled ? "Artifact decay scheduled" : nullptr, true},
+        {hud.countdown ? countdown : nullptr, hud.urgent},
+        {hud.region, false},
+    };
+    constexpr float paddingX = 12.0f, paddingY = 7.0f;
+    float top = 12.0f;
+    auto* draw = ImGui::GetForegroundDrawList();
+    const auto accent = ImGui::GetColorU32(ImVec4(1.0f, 0.65f, 0.3f, 1.0f));
+    for (const auto& row : rows) {
+        if (!row.text) continue;
+        const auto text = ImGui::CalcTextSize(row.text);
+        const auto bottom = top + text.y + 2.0f * paddingY;
+        if (frame.width < text.x + 2.0f * paddingX || frame.height < bottom) continue;
+        const auto left = (static_cast<float>(frame.width) - text.x) * .5f;
+        const ImVec2 min{left - paddingX, top};
+        const ImVec2 max{left + text.x + paddingX, bottom};
+        const auto rounding = ImGui::GetStyle().WindowRounding;
+        draw->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_WindowBg), rounding);
+        if (row.highlight) draw->AddRect(min, max, accent, rounding);
+        draw->AddText({left, top + paddingY}, row.highlight ? accent : ImGui::GetColorU32(ImGuiCol_Text), row.text);
+        top = bottom + 4.0f;
+    }
+    ImGui::Render();
+    ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
 }
 
 void Graphics::motion(float dx, float dy, const Frame& frame) {

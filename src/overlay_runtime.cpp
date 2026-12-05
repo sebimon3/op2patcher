@@ -36,6 +36,7 @@ struct Runtime {
     Requests* requests = nullptr;
     Graphics graphics;
     Graphics::Frame frame;
+    artifactdecay::Options decayOptions;
     overlay_input::Gate input;
     overlay_input::QuietDrain quiet;
     Pending pending[2]{};
@@ -137,8 +138,17 @@ HRESULT WINAPI end_scene(IDirect3DDevice9* device) noexcept {
             if (runtime.frameThread == thread) close_input();
         } else {
             try {
+                const auto decay = artifactdecay::read(now);
+                if (decay.state != artifactdecay::State::Off) {
+                    View view;
+                    uint32_t sequence = 0;
+                    if (runtime.status->view.read(view, sequence))
+                        runtime.decayOptions = artifactdecay::decode_options(view.decayOptions);
+                }
                 const auto previousWindow = runtime.frame.window;
-                if (input_open() || runtime.input.waiting_for_mouse(now) || !fresh(now, runtime.lastInspect, 100)) {
+                const auto hud = artifactdecay::make_hud(decay, runtime.decayOptions, now);
+                if (input_open() || hud || runtime.input.waiting_for_mouse(now) ||
+                    !fresh(now, runtime.lastInspect, 100)) {
                     runtime.lastInspect = now;
                     if (!runtime.graphics.inspect(*device, runtime.frame)) runtime.frame = {};
                 }
@@ -148,8 +158,10 @@ HRESULT WINAPI end_scene(IDirect3DDevice9* device) noexcept {
                 } else if (input_open()) {
                     runtime.requests->interactiveFrame.store(now, std::memory_order_release);
                     runtime.requests->panelFrame.store(now, std::memory_order_release);
-                    if (!runtime.graphics.draw(*device, runtime.frame, now, *runtime.status, *runtime.requests))
+                    if (!runtime.graphics.draw(*device, runtime.frame, now, *runtime.status, *runtime.requests, decay))
                         close_input();
+                } else if (runtime.input.phase() == Phase::Closed && hud) {
+                    runtime.graphics.draw_decay_hud(*device, runtime.frame, now, hud);
                 }
             } catch (...) {
                 runtime.disabled = true;
@@ -307,6 +319,14 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const o
             InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(address), nullptr, nullptr))
             return 0;
     }
+    if (request->decayGame || request->decayLua || request->decaySlot) {
+        const auto address = request->decaySlot;
+        if (!request->decayGame || !request->decayLua ||
+            !valid_region(address, sizeof(uintptr_t), MEM_PRIVATE, PAGE_READWRITE) ||
+            std::find(request->slots.begin(), request->slots.end(), address) != request->slots.end() ||
+            InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(address), nullptr, nullptr))
+            return 0;
+    }
     const auto* status = reinterpret_cast<const overlay::Status*>(request->status);
     if (!overlay::valid_hotkey(status->hotkey) ||
         initializing.test_and_set(std::memory_order_acq_rel)) return 0;
@@ -325,6 +345,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const o
         if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(request->slots[i]), entries[i], nullptr))
             return 0;
     }
+    if (request->decaySlot)
+        artifactdecay::initialize(request->decayGame, request->decayLua, request->decaySlot, status->heartbeat);
     ready.store(true, std::memory_order_release);
     return overlay::initialized;
 }

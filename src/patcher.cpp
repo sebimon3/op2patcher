@@ -1,4 +1,5 @@
 #include "patcher.h"
+#include "artifact_decay.h"
 #include "game_module_snapshot.h"
 #include "wide_fov_patch.h"
 #include "keyboard_layout_patch.h"
@@ -439,6 +440,10 @@ namespace patcher {
         const bool keyboardCandidate = selected_type("keyboard_layout");
         const bool thirdPersonCandidate = selected_type("third_person");
         const bool headBobCandidate = selected_type("zero_head_bob");
+        const bool decayRequested = selected_type(artifactdecay::patchId);
+        bool decayCandidate = decayRequested && overlayOptions;
+        if (decayRequested && !decayCandidate)
+            log_line(log, "Artifact decay: assign an in-game overlay hotkey to use the readout.", true);
         sourcemovement::InitRequest sourceMovementRequest;
         sourceMovementRequest.features = 0;
         if (selected_type("source_air_strafing")) sourceMovementRequest.features |= sourcemovement::AirStrafing;
@@ -474,12 +479,13 @@ namespace patcher {
         const bool reticleCandidate = loadRenderer || unarmedScaleExponent != 0 || spreadSpeed != 0.0f;
         uint64_t liveAddress = 0, unarmedTextureSlot = 0;
         crosshair::LiveSession liveSession;
-        const int loadPatchCount = keyboardCandidate + reticleCandidate + thirdPersonCandidate + headBobCandidate +
-                                   sourceMovementCandidate;
-        const bool installAtLoad = loadPatchCount != 0;
+        const int requiredLoadPatchCount = keyboardCandidate + reticleCandidate + thirdPersonCandidate +
+            headBobCandidate + sourceMovementCandidate;
+        const int loadPatchCount = requiredLoadPatchCount + decayCandidate;
         const std::string loadPatch = loadPatchCount > 1 ? "Game patches" :
             keyboardCandidate ? "Keyboard layout patch" : thirdPersonCandidate ? "Better third person" :
-            headBobCandidate ? "Fix zero head bob" : sourceMovementCandidate ? "Source movement" : "Crosshair";
+            headBobCandidate ? "Fix zero head bob" : sourceMovementCandidate ? "Source movement" :
+            decayCandidate ? "Artifact decay" : "Crosshair";
         crosshairfallback::Payload reticlePayload;
         crosshairfallback::Payload overlayPayload;
         crosshairfallback::Payload thirdPersonPayload;
@@ -513,7 +519,7 @@ namespace patcher {
             log_line(log, "Dynamic FOV unavailable: " + why, true);
         };
         HeldFile engineFile, startupGameFile; std::string verificationError;
-        if (installAtLoad) {
+        if (loadPatchCount) {
             if (!verify_file(exePath, widefov::kEngineHash, engineFile, verificationError)) {
                 fatalError = loadPatch + ": " + verificationError; return false;
             }
@@ -529,9 +535,15 @@ namespace patcher {
             }
             const std::string dll = std::string(absolute.data(), name) + "xrGame.dll";
             if (!verify_file(dll, widefov::kGameHash, startupGameFile, verificationError)) {
-                fatalError = loadPatch + ": " + verificationError; return false;
+                if (requiredLoadPatchCount) {
+                    fatalError = loadPatch + ": " + verificationError;
+                    return false;
+                }
+                log_line(log, "Artifact decay unavailable: " + verificationError, true);
+                decayCandidate = false;
             }
         }
+        const bool installAtLoad = requiredLoadPatchCount || decayCandidate;
         if (fovCandidate && !installAtLoad && !verify_file(exePath, widefov::kEngineHash, engineFile, verificationError))
             disableFov(verificationError);
         if (loadRenderer && !reticlePayload.verify(fatalError)) return false;
@@ -622,7 +634,7 @@ namespace patcher {
                 deferred.push_back(&def);
             } else if (type == "keyboard_layout" || type == "third_person" || type == "zero_head_bob" ||
                        type == "source_air_strafing" || type == "source_bunny_hopping" ||
-                       type == "source_hold_to_hop") {
+                       type == "source_hold_to_hop" || type == artifactdecay::patchId) {
                 // Verified startup patches are installed outside this loop.
             } else {
                 log_line(log, "Unknown patch type: " + type, true);
@@ -680,6 +692,9 @@ namespace patcher {
                     if (!sourcemovement::install(pi.hProcess, startupGameFile.value, xrBase,
                             sourceMovementRequest.features, sourceMovementRequest.slots, error)) return false;
                 }
+                if (decayCandidate && !overlay::install_decay(pi.hProcess, startupGameFile.value, xrBase,
+                                                              overlayRequest.decaySlot, error))
+                    return false;
                 return !keyboardCandidate || keyboardlayout::install_game(pi.hProcess, gameBase, xrBase, error);
             };
             if (!startup::install_at_load(pi, L"xrGame.dll", install, fatalError)) {
@@ -800,6 +815,21 @@ namespace patcher {
         }
 
         if (overlayOptions) {
+            HeldFile luaFile;
+            if (overlayRequest.decaySlot) {
+                constexpr char luaHash[] = "F47CA5E91B5FBFD859A271E28FCE35D337DE0D19035F7BF70C44790270F8D6AC";
+                std::wstring path;
+                size_t size = 0;
+                uint64_t lua = 0;
+                if (module_base_toolhelp(pi.dwProcessId, "xrLua.dll", lua, size, path) &&
+                    verify_file(path, luaHash, luaFile, verificationError)) {
+                    overlayRequest.decayGame = reticleGameBase;
+                    overlayRequest.decayLua = lua;
+                } else {
+                    overlayRequest.decaySlot = 0; // the relay continues to call the untouched Lua import
+                    log_line(log, "Artifact decay unavailable: could not verify the loaded xrLua.dll.", true);
+                }
+            }
             if (!overlayPayload.start_overlay(pi.hProcess, overlayRequest, fatalError)) {
                 log_line(log, "Overlay initialization failed: " + fatalError, true);
                 TerminateProcess(pi.hProcess, 1);

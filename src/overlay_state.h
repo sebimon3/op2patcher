@@ -1,5 +1,6 @@
 #pragma once
 
+#include "artifact_decay.h"
 #include "fov_settings.h"
 #include "crosshair_live.h"
 #include "settings_channel.h"
@@ -44,6 +45,7 @@ enum Patch : uint32_t {
     SourceAirStrafing = 32u,
     SourceBunnyHopping = 64u,
     SourceHoldToHop = 128u,
+    ArtifactDecay = 256u,
 };
 
 struct FovOptions {
@@ -67,11 +69,13 @@ struct View {
     int32_t runningUnarmedScale = 0;
     thirdperson::Settings camera;
     float airAcceleration = sourcemovement::airAcceleration;
+    uint32_t decayOptions = artifactdecay::encode_options({});
 };
 
 enum class Action : uint32_t {
     None, SetPatch, SetFov, ApplyFov, RestoreFov, SetReticle, ExportReticle, SetAutowalk,
     PreviewFov, PreviewReticle, SetView, PreviewView, CancelViewPreview, SetAirAcceleration,
+    SetArtifactDecayOptions,
 };
 
 enum class Result : uint32_t { Ok, Invalid, FovUnavailable, SaveFailed, ExportFailed };
@@ -104,7 +108,7 @@ struct Requests {
 
 static_assert(sizeof(std::atomic<uint64_t>) == 8 && std::atomic<uint64_t>::is_always_lock_free);
 static_assert(sizeof(std::atomic<uint32_t>) == 4 && std::atomic<uint32_t>::is_always_lock_free);
-static_assert(sizeof(View) == 156 && sizeof(Edit) == 136);
+static_assert(sizeof(View) == 160 && sizeof(Edit) == 136);
 
 inline constexpr uint64_t hostTimeout = 1500;
 inline constexpr uint64_t inputTimeout = 500;

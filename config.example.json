@@ -45,6 +45,11 @@
   "movement": {
     "airAcceleration": 10
   },
+  "artifactDecay": {
+    "showRegion": true,
+    "showScheduled": true,
+    "countdown": "off"
+  },
   "autowalk": {
     "enabled": false,
     "toggleBinding": []

@@ -1,0 +1,208 @@
+#include "artifact_decay.h"
+#include "artifact_decay_script.h"
+#include "settings_channel.h"
+
+#include <windows.h>
+
+#include <cmath>
+#include <cstring>
+
+namespace artifactdecay {
+namespace {
+
+struct Lua;
+
+// Lua 5.1 x64 ABI used by the pinned xrLua.dll. Only `source` is read.
+struct DebugInfo {
+    int event;
+    const char* name;
+    const char* nameWhat;
+    const char* what;
+    const char* source;
+    int currentLine, upvalueCount, firstLine, lastLine;
+    char shortSource[60];
+    int callInfo;
+};
+static_assert(sizeof(DebugInfo) == 120 && offsetof(DebugInfo, source) == 32);
+
+constexpr int functionType = 6;
+constexpr int numberType = 3;
+constexpr int booleanType = 1;
+constexpr int registryIndex = -10000;
+constexpr uint64_t sampleInterval = 200;
+constexpr uint64_t sampleTimeout = 1500;
+
+using BinderCall = int (*)(Lua*, int, int);
+struct LuaApi {
+    int (*getTop)(Lua*);
+    void (*setTop)(Lua*, int);
+    int (*checkStack)(Lua*, int);
+    int (*type)(Lua*, int);
+    int (*getInfo)(Lua*, const char*, DebugInfo*);
+    void (*pushValue)(Lua*, int);
+    void (*pushLight)(Lua*, void*);
+    void (*rawGet)(Lua*, int);
+    int (*loadBuffer)(Lua*, const char*, size_t, const char*);
+    int (*protectedCall)(Lua*, int, int, int);
+    double (*toNumber)(Lua*, int);
+    int (*toBoolean)(Lua*, int);
+    const void* (*toPointer)(Lua*, int);
+};
+
+LuaApi lua{};
+BinderCall original = nullptr;
+const std::atomic<uint64_t>* hostHeartbeat = nullptr;
+ipc::Channel<Sample> samples;
+std::atomic<bool> enabled{false};
+std::atomic_flag sampling = ATOMIC_FLAG_INIT;
+DWORD actorThread = 0;
+Lua* lastState = nullptr;
+const void* lastTimer = nullptr;
+uint64_t lastPoll = 0;
+uint64_t lastDeadline = 0;
+Sample lastSample{};
+char registryKey;
+
+template<typename T>
+bool bind(T& target, HMODULE module, const char* name) {
+    target = reinterpret_cast<T>(GetProcAddress(module, name));
+    return target != nullptr;
+}
+
+bool resolve_lua(HMODULE module) {
+    return bind(original, module, "?pcall@detail@luabind@@YAHPEAUlua_State@@HH@Z") &&
+        bind(lua.getTop, module, "lua_gettop") && bind(lua.setTop, module, "lua_settop") &&
+        bind(lua.checkStack, module, "lua_checkstack") && bind(lua.type, module, "lua_type") &&
+        bind(lua.getInfo, module, "lua_getinfo") && bind(lua.pushValue, module, "lua_pushvalue") &&
+        bind(lua.pushLight, module, "lua_pushlightuserdata") && bind(lua.rawGet, module, "lua_rawget") &&
+        bind(lua.loadBuffer, module, "luaL_loadbuffer") && bind(lua.protectedCall, module, "lua_pcall") &&
+        bind(lua.toNumber, module, "lua_tonumber") && bind(lua.toBoolean, module, "lua_toboolean") &&
+        bind(lua.toPointer, module, "lua_topointer");
+}
+
+bool recent(uint64_t now, uint64_t then, uint64_t limit) {
+    return then && now >= then && now - then <= limit;
+}
+
+bool is_actor_script(const char* source) {
+    if (!source || *source++ != '@') return false;
+    const auto* name = source;
+    for (auto* cursor = source; *cursor; ++cursor)
+        if (*cursor == '/' || *cursor == '\\') name = cursor + 1;
+    return _stricmp(name, "bind_actor.script") == 0;
+}
+
+bool game_time(double value) {
+    // Both clock and deadline are absolute game milliseconds represented as
+    // Lua numbers. Leave room for an exact, non-overflowing subtraction.
+    return std::isfinite(value) && value >= 0.0 && value <= 9007199254740991.0;
+}
+
+Sample poll(Lua* state, int top, uint64_t now, uint64_t& nextDeadline, const void*& timer) {
+    Sample result{State::Unavailable, Cause::Unknown, 0, now, 0};
+    lua.pushLight(state, &registryKey);
+    lua.rawGet(state, registryIndex);
+    if (lua.type(state, -1) != functionType) {
+        lua.setTop(state, top);
+        if (lua.loadBuffer(state, observer, sizeof(observer) - 1, "=OP2Patcher artifact decay") != 0)
+            return result;
+        lua.pushLight(state, &registryKey);
+        if (lua.protectedCall(state, 1, 1, 0) != 0 || lua.type(state, -1) != functionType)
+            return result;
+    }
+
+    lua.pushValue(state, top - 1); // active binder is the first argument of the stock call
+    if (lua.protectedCall(state, 1, 6, 0) != 0 || lua.type(state, -6) != numberType)
+        return result;
+    if (lua.type(state, -2) == booleanType)
+        result.region = lua.toBoolean(state, -2) ? Region::Inside : Region::Outside;
+    timer = lua.toPointer(state, -1);
+    const auto kind = lua.toNumber(state, -6);
+    if (kind == 1) result.state = State::Idle;
+    if (kind != 2 || lua.type(state, -5) != numberType || lua.type(state, -4) != numberType ||
+        lua.type(state, -3) != numberType) return result;
+
+    const auto deadline = lua.toNumber(state, -5);
+    const auto clock = lua.toNumber(state, -4);
+    if (!game_time(deadline) || !game_time(clock)) return result;
+    const auto cause = lua.toNumber(state, -3);
+    result.state = State::Pending;
+    if (cause == 1) result.cause = Cause::Restrictor;
+    if (cause == 2) result.cause = Cause::Retry;
+    if (deadline > clock) result.remainingMs = static_cast<uint64_t>(std::ceil(deadline - clock));
+    nextDeadline = static_cast<uint64_t>(deadline);
+    return result;
+}
+
+void observe(Lua* state, int arguments, int results) {
+    if (!state || arguments != 2 || results != 0) return;
+    const auto now = GetTickCount64();
+    if (!recent(now, hostHeartbeat->load(std::memory_order_acquire), sampleTimeout)) return;
+    if (sampling.test_and_set(std::memory_order_acquire)) return;
+    struct Release {
+        ~Release() { sampling.clear(std::memory_order_release); }
+    } release;
+    const auto thread = GetCurrentThreadId();
+    if ((actorThread && thread != actorThread) || recent(now, lastPoll, sampleInterval - 1)) return;
+    const auto top = lua.getTop(state);
+    // The other caller of the stock template passes an integer to
+    // on_state_change. Only the local actor binder's script may publish.
+    if (top < 3 || lua.type(state, top - 2) != functionType || !lua.checkStack(state, 8)) return;
+    DebugInfo debug{};
+    lua.pushValue(state, top - 2);
+    const bool actorScript = lua.getInfo(state, ">S", &debug) && is_actor_script(debug.source);
+    lua.setTop(state, top);
+    if (!actorScript) return;
+    actorThread = thread;
+    lastPoll = now;
+    uint64_t nextDeadline = 0;
+    const void* timer = nullptr;
+    auto sample = poll(state, top, now, nextDeadline, timer);
+    lua.setTop(state, top);
+    const bool continuous = state == lastState && timer && timer == lastTimer &&
+        recent(now, lastSample.sampledAt, sampleTimeout);
+    if (continuous && sample.region == Region::Outside) {
+        if (lastSample.region == Region::Inside) sample.leftAt = now;
+        if (lastSample.region == Region::Outside) sample.leftAt = lastSample.leftAt;
+    }
+    if (sample.cause == Cause::Restrictor) {
+        const bool same = state == lastState && timer == lastTimer && lastSample.cause == Cause::Restrictor &&
+            lastDeadline == nextDeadline;
+        sample.noticeAt = same ? lastSample.noticeAt : now;
+    }
+    lastState = state;
+    lastTimer = timer;
+    lastDeadline = nextDeadline;
+    lastSample = sample;
+    samples.publish(sample);
+}
+
+int binder_call(Lua* state, int arguments, int results) {
+    observe(state, arguments, results);
+    return original(state, arguments, results);
+}
+
+} // namespace
+
+bool initialize(uint64_t game, uint64_t vm, uint64_t slot,
+                const std::atomic<uint64_t>& heartbeat) noexcept {
+    const auto module = GetModuleHandleW(L"xrLua.dll");
+    if (!module || vm != reinterpret_cast<uint64_t>(module) ||
+        game != reinterpret_cast<uint64_t>(GetModuleHandleW(L"xrGame.dll")) ||
+        !resolve_lua(module) || original != *reinterpret_cast<const BinderCall*>(game + binderImport)) return false;
+    hostHeartbeat = &heartbeat;
+    if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot),
+                                          reinterpret_cast<void*>(&binder_call), nullptr)) return false;
+    enabled.store(true, std::memory_order_release);
+    return true;
+}
+
+Sample read(uint64_t now) noexcept {
+    if (!enabled.load(std::memory_order_acquire)) return {};
+    Sample result;
+    uint32_t ticket = 0;
+    if (samples.read(result, ticket) && recent(now, result.sampledAt, sampleTimeout)) return result;
+    return {State::Unavailable};
+}
+
+} // namespace artifactdecay

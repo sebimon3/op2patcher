@@ -2,6 +2,7 @@
 
 #include "crosshair_appearance_ui.h"
 #include "crosshair_live.h"
+#include "artifact_decay_ui.h"
 #include "hotkeys.h"
 #include "imgui_internal.h"
 #include "source_movement_math.h"
@@ -28,6 +29,7 @@ const char* result_text(Result result, Action action) {
         switch (action) {
         case Action::SetPatch:
         case Action::SetAirAcceleration: return "Saved for next launch.";
+        case Action::SetArtifactDecayOptions: return "HUD settings saved.";
         case Action::ApplyFov:
         case Action::RestoreFov: return "FOV updated in this game.";
         case Action::ExportReticle: return "DDS saved beside the launcher.";
@@ -126,6 +128,7 @@ void Panel::close() noexcept {
         reticleDirty_ = false;
         cameraDirty_ = false;
         patchesDirty_ = false;
+        decayDirty_ = false;
     }
 }
 
@@ -187,6 +190,60 @@ void Panel::draw_patch_states(bool busy, bool movement) {
         ImGui::TextColored(nextLaunch == running ? muted : warning, "%s", nextLaunch ? "On" : "Off");
     }
     ImGui::EndTable();
+}
+
+void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {
+    using artifactdecay::Cause;
+    using artifactdecay::Region;
+    using artifactdecay::State;
+
+    ImGui::SeparatorText("Artifact decay");
+    const bool available = haveView_ && (latest_.availablePatches & ArtifactDecay);
+    const bool running = haveView_ && (latest_.runningPatches & ArtifactDecay);
+    bool enabled = (savedPatchesDraft_ & ArtifactDecay) != 0;
+    ImGui::BeginDisabled(busy || !available);
+    if (ImGui::Checkbox("Enable artifact decay readout##artifact_decay_master", &enabled)) {
+        savedPatchesDraft_ = enabled ? savedPatchesDraft_ | ArtifactDecay : savedPatchesDraft_ & ~ArtifactDecay;
+        patchesDirty_ = true;
+        send({Action::SetPatch, (ArtifactDecay << 1) | (enabled ? 1u : 0u)});
+    }
+    ImGui::EndDisabled();
+    if (!available) {
+        text_wrapped("Unavailable in patches.json.");
+    } else {
+        ImGui::TextColored(enabled != running ? warning : muted, "This game: %s    Next launch: %s",
+                           running ? "On" : "Off", enabled ? "On" : "Off");
+    }
+
+    ImGui::SeparatorText("HUD");
+    const bool optionsChanged = artifactdecay::ui::draw_options(decayDraft_, busy);
+    if (!busy && optionsChanged) {
+        decayDirty_ = true;
+        if (!send({Action::SetArtifactDecayOptions, artifactdecay::encode_options(decayDraft_)}))
+            decayDirty_ = false;
+    }
+
+    ImGui::SeparatorText("Current game");
+    if (decay.region == Region::Inside) ImGui::TextUnformatted("Inside decay restrictor");
+    else if (decay.region == Region::Outside) ImGui::TextUnformatted("Outside decay restrictor");
+    else text_wrapped("Region unknown.");
+    switch (decay.state) {
+    case State::Off:
+        text_wrapped(running ? "Readout unavailable for this game." : "Readout is off this game.");
+        break;
+    case State::Unavailable: text_wrapped("Waiting for the game timer."); break;
+    case State::Idle: text_wrapped("No decay check scheduled."); break;
+    case State::Pending:
+        if (decay.remainingMs) {
+            const auto seconds = static_cast<unsigned long long>((decay.remainingMs + 999) / 1000);
+            ImGui::Text("Next check in %llu:%02llu (game time)", seconds / 60, seconds % 60);
+        } else {
+            ImGui::TextUnformatted("Decay check due.");
+        }
+        text_wrapped(decay.cause == Cause::Restrictor ? "Scheduled by a decay restrictor."
+            : decay.cause == Cause::Retry ? "Retry after an earlier check." : "Origin unknown.");
+        break;
+    }
 }
 
 void Panel::draw_fov(bool busy) {
@@ -468,7 +525,7 @@ bool Panel::draw_movement(bool busy) {
     return active;
 }
 
-bool Panel::draw(const Status& status, Requests& requests) {
+bool Panel::draw(const Status& status, Requests& requests, const artifactdecay::Sample& decay) {
     requests_ = &requests;
     // Read the acknowledgment before sampling settings, so a successful
     // edit cannot be overwritten by a view from before the acknowledgment.
@@ -481,6 +538,7 @@ bool Panel::draw(const Status& status, Requests& requests) {
         reticleDirty_ = false;
         cameraDirty_ = false;
         patchesDirty_ = false;
+        decayDirty_ = false;
         appearanceDirty_ = false;
     }
     View sampled{};
@@ -492,6 +550,7 @@ bool Panel::draw(const Status& status, Requests& requests) {
         if (!reticleDirty_) reticleDraft_ = sampled.reticle;
         if (!cameraDirty_) cameraDraft_ = sampled.camera;
         if (!patchesDirty_) savedPatchesDraft_ = sampled.savedPatches;
+        if (!decayDirty_) decayDraft_ = artifactdecay::decode_options(sampled.decayOptions);
     }
     const bool ready = haveView_ && (latest_.flags & InputReady) != 0;
     const bool busy = pendingTicket_ != 0 || !ready;
@@ -531,6 +590,7 @@ bool Panel::draw(const Status& status, Requests& requests) {
             draw_tab_page("FOV", footerHeight, [&] { draw_fov(busy); });
             draw_tab_page("View", footerHeight, [&] { cameraActive = draw_view(busy); });
             draw_tab_page("Movement", footerHeight, [&] { airAccelerationActive = draw_movement(busy); });
+            draw_tab_page("Others", footerHeight, [&] { draw_others(busy, decay); });
             ImGui::EndTabBar();
         }
         const Result ackResult = static_cast<Result>(value(observedAckWord_));
