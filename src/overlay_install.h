@@ -6,6 +6,9 @@
 #include <string>
 
 namespace overlay {
+enum class WorldInstall { Unsupported, Installed, Unsafe };
+WorldInstall install_decay_world(HANDLE child, HANDLE file, uint64_t renderer,
+                                 uint64_t& slot, std::string& error);
 
 // Only before resuming the verified child. On failure, terminate that child
 // without resuming it; some sites may already reference installed relays.

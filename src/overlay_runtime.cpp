@@ -1,4 +1,5 @@
 #include "overlay_graphics.h"
+#include "artifact_decay_world_draw.h"
 #include "overlay_input.h"
 #include "overlay_protocol.h"
 #include "source_movement.h"
@@ -56,6 +57,72 @@ std::atomic<bool> ready{false};
 std::atomic<bool> gameplayBlocked{false};
 std::atomic_flag initializing = ATOMIC_FLAG_INIT;
 SRWLOCK callbackLock = SRWLOCK_INIT;
+
+using SortedHud = void (*)(void*);
+SortedHud sortedHud = nullptr;
+uint64_t r2Base = 0;
+uint64_t engineBase = 0;
+uint64_t gameBase = 0;
+bool worldDrawFailed = false;
+uint64_t worldBlockedAt = 0;
+
+bool world_targets(IDirect3DDevice9& device, uint64_t hw, uint64_t renderer) noexcept {
+    using artifactdecay::boundary::read_field;
+    const auto target = read_field<uint64_t>(renderer, 0x6d0);
+    const auto generic = target ? read_field<uint64_t>(target, 0x90) : 0;
+    auto* const expectedColor = generic ? read_field<IDirect3DSurface9*>(generic, 0x18) : nullptr;
+    auto* const expectedDepth = read_field<IDirect3DSurface9*>(hw, 0x20);
+    if (!expectedColor || !expectedDepth) return false;
+
+    IDirect3DSurface9* color = nullptr;
+    IDirect3DSurface9* depth = nullptr;
+    const bool same = SUCCEEDED(device.GetRenderTarget(0, &color)) && color == expectedColor &&
+        SUCCEEDED(device.GetDepthStencilSurface(&depth)) && depth == expectedDepth;
+    if (color) color->Release();
+    if (depth) depth->Release();
+    return same;
+}
+
+void draw_world(uint64_t renderer) noexcept {
+    namespace boundary = artifactdecay::boundary;
+    if (!ready.load(std::memory_order_acquire) || worldDrawFailed ||
+        renderer != r2Base + boundary::rendererObject) return;
+    const auto now = GetTickCount64();
+    View view{};
+    uint32_t ticket = 0;
+    const bool active = fresh(now, runtime.status->heartbeat.load(std::memory_order_acquire), hostTimeout) &&
+        runtime.status->view.read(view, ticket) && (view.runningPatches & ArtifactDecay) &&
+        artifactdecay::decode_options(view.decayOptions).showBoundary;
+    artifactdecay::set_boundary_polling(engineBase, gameBase, active);
+    if (!active) return;
+
+    const auto sample = artifactdecay::read(now);
+    if (sample.zone >= std::size(boundary::zones) || !fresh(now, sample.sampledAt, 350)) return;
+    const auto thread = GetCurrentThreadId();
+    if (sample.scene.thread != thread || !sample.scene.matches(boundary::gameplay_scene(engineBase, gameBase, thread))) {
+        worldBlockedAt = now;
+        return;
+    }
+    if (sample.sampledAt <= worldBlockedAt) return;
+    boundary::Mesh mesh;
+    if (!boundary::build(boundary::zones[sample.zone], sample.actor, mesh)) return;
+
+    // Pinned engine exports HW and Device. Forward binds generic0 and base
+    // depth and uses Device.mFullTransform for its full world viewport.
+    const auto hw = engineBase + boundary::hwRva;
+    auto* const device = boundary::read_field<IDirect3DDevice9*>(hw, 0x10);
+    if (!device || !world_targets(*device, hw, renderer)) return;
+    const auto matrix = boundary::read_field<D3DMATRIX>(engineBase + boundary::deviceRva, 0x340);
+    if (boundary::draw(*device, matrix, mesh) == boundary::DrawResult::RestoreFailed) {
+        worldDrawFailed = true;
+        artifactdecay::set_boundary_polling(engineBase, gameBase, false);
+    }
+}
+
+void draw_before_sorted_hud(void* renderer) noexcept {
+    draw_world(reinterpret_cast<uint64_t>(renderer));
+    sortedHud(renderer);
+}
 
 class CallbackLock {
 public:
@@ -327,6 +394,16 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const o
             InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(address), nullptr, nullptr))
             return 0;
     }
+    if (request->decayRenderer || request->decayWorldSlot) {
+        const auto address = request->decayWorldSlot;
+        if (!request->decaySlot || address == request->decaySlot ||
+            request->decayRenderer != reinterpret_cast<uint64_t>(GetModuleHandleW(L"xrRender_R2.dll")) ||
+            !request->decayRenderer ||
+            !valid_region(address, sizeof(uintptr_t), MEM_PRIVATE, PAGE_READWRITE) ||
+            std::find(request->slots.begin(), request->slots.end(), address) != request->slots.end() ||
+            InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(address), nullptr, nullptr))
+            return 0;
+    }
     const auto* status = reinterpret_cast<const overlay::Status*>(request->status);
     if (!overlay::valid_hotkey(status->hotkey) ||
         initializing.test_and_set(std::memory_order_acq_rel)) return 0;
@@ -345,8 +422,16 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const o
         if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(request->slots[i]), entries[i], nullptr))
             return 0;
     }
-    if (request->decaySlot)
-        artifactdecay::initialize(request->decayGame, request->decayLua, request->decaySlot, status->heartbeat);
+    if (request->decaySlot &&
+        artifactdecay::initialize(request->decayGame, request->decayLua, request->decaySlot, status->heartbeat) &&
+        request->decayWorldSlot) {
+        engineBase = request->engine;
+        gameBase = request->decayGame;
+        r2Base = request->decayRenderer;
+        sortedHud = reinterpret_cast<SortedHud>(r2Base + artifactdecay::boundary::sortedHud);
+        InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(request->decayWorldSlot),
+                                          reinterpret_cast<void*>(&draw_before_sorted_hud), nullptr);
+    }
     ready.store(true, std::memory_order_release);
     return overlay::initialized;
 }

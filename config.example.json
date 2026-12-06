@@ -48,7 +48,8 @@
   "artifactDecay": {
     "showRegion": true,
     "showScheduled": true,
-    "countdown": "off"
+    "countdown": "off",
+    "showBoundary": false
   },
   "autowalk": {
     "enabled": false,

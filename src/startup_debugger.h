@@ -11,5 +11,6 @@ using OnLibrary = std::function<bool(HANDLE file, uint64_t base, std::string& er
 // DLL. Every target thread is stopped by Windows. On success we detach; on
 // any failure we terminate this child before releasing the debug stop.
 bool install_at_load(PROCESS_INFORMATION& child, const wchar_t* library,
-                     const OnLibrary& install, std::string& error, DWORD timeoutMs = 20000);
+                      const OnLibrary& install, std::string& error, DWORD timeoutMs = 20000,
+                      const wchar_t* earlierLibrary = nullptr, const OnLibrary& earlier = {});
 }

@@ -53,19 +53,7 @@ local function observe(module, name, cause)
     wrapped[name] = wrapper
 end
 
-local function sample(binder)
-    local db = rawget(_G, "db")
-    local actor = type(db) == "table" and rawget(db, "actor")
-    local object = binder.object
-    if not actor or not object or actor:id() ~= object:id() or not actor:alive() then return 0 end
-    -- Stock sr_idle grants this infoportion on entry and clears it on exit,
-    -- regardless of whether the entry action schedules anything.
-    local region
-    local hasInfo = rawget(_G, "has_info")
-    if type(hasInfo) == "function" then
-        local ok, inside = pcall(hasInfo, regionFlag)
-        if ok and type(inside) == "boolean" then region = inside end
-    end
+local function sample_timer(region)
     local timer = rawget(_G, "Timer")
     local game = rawget(_G, "game")
     if type(game) ~= "table" or type(game.milliseconds) ~= "function" then
@@ -84,6 +72,36 @@ local function sample(binder)
     local now = game.milliseconds()
     if type(now) ~= "number" then return 0, nil, nil, nil, region end
     return 2, row[2], now, seen[row] or 0, region, timer
+end
+
+local function position(actor, binder)
+    local level = rawget(_G, "level")
+    if binder.started or type(level) ~= "table" or type(level.name) ~= "function" or
+        type(level.present) ~= "function" or not level.present() or
+        type(level.main_input_receiver) ~= "function" or level.main_input_receiver() then return end
+    local point = actor:position()
+    return level.name(), point.x, point.y, point.z
+end
+
+local function sample(binder, wantBoundary)
+    local db = rawget(_G, "db")
+    local actor = type(db) == "table" and rawget(db, "actor")
+    local object = binder.object
+    if not actor or not object or actor:id() ~= object:id() or not actor:alive() then return 0 end
+    -- Stock sr_idle grants this infoportion on entry and clears it on exit,
+    -- regardless of whether the entry action schedules anything.
+    local region
+    local hasInfo = rawget(_G, "has_info")
+    if type(hasInfo) == "function" then
+        local ok, inside = pcall(hasInfo, regionFlag)
+        if ok and type(inside) == "boolean" then region = inside end
+    end
+    local state, due, clock, cause, inside, timer = sample_timer(region)
+    if wantBoundary then
+        local ok, map, x, y, z = pcall(position, actor, binder)
+        if ok then return state, due, clock, cause, inside, timer, map, x, y, z end
+    end
+    return state, due, clock, cause, inside, timer
 end
 
 if debug and type(debug.getregistry) == "function" then

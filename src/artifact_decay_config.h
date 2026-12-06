@@ -12,6 +12,8 @@ inline Options load_options(const JsonValue* value) {
         result.showRegion = region->boolean;
     if (const auto* scheduled = value->find("showScheduled"); scheduled && scheduled->type == JsonValue::Bool)
         result.showScheduled = scheduled->boolean;
+    if (const auto* boundary = value->find("showBoundary"); boundary && boundary->type == JsonValue::Bool)
+        result.showBoundary = boundary->boolean;
     const auto countdown = value->str("countdown");
     if (countdown == "lastFiveMinutes") result.countdown = Countdown::LastFiveMinutes;
     else if (countdown == "whilePending") result.countdown = Countdown::WhilePending;
@@ -28,6 +30,8 @@ inline std::string options_json(const Options& options) {
     else if (options.countdown == Countdown::WhilePending) countdown = "whilePending";
     json += ", \"countdown\": ";
     json += json_quote(countdown);
+    json += ", \"showBoundary\": ";
+    json += options.showBoundary ? "true" : "false";
     json += "}";
     return json;
 }

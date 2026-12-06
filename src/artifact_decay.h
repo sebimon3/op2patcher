@@ -1,5 +1,8 @@
 #pragma once
 
+#include "artifact_decay_boundary.h"
+#include "artifact_decay_scene.h"
+
 #include <atomic>
 #include <cstdint>
 
@@ -21,20 +24,21 @@ struct Options {
     bool showRegion = true;
     bool showScheduled = true;
     Countdown countdown = Countdown::Off;
+    bool showBoundary = false;
 };
 
 inline constexpr uint32_t encode_options(const Options& options) {
     return (options.showRegion ? 1u : 0u) | (options.showScheduled ? 2u : 0u) |
-        (static_cast<uint32_t>(options.countdown) << 2);
+        (static_cast<uint32_t>(options.countdown) << 2) | (options.showBoundary ? 16u : 0u);
 }
 
 inline constexpr bool valid_options(uint32_t bits) {
-    return (bits >> 2) <= static_cast<uint32_t>(Countdown::WhilePending);
+    return bits < 32 && ((bits >> 2) & 3u) <= static_cast<uint32_t>(Countdown::WhilePending);
 }
 
 inline constexpr Options decode_options(uint32_t bits) {
     if (!valid_options(bits)) return {};
-    return {(bits & 1u) != 0, (bits & 2u) != 0, static_cast<Countdown>(bits >> 2)};
+    return {(bits & 1u) != 0, (bits & 2u) != 0, static_cast<Countdown>((bits >> 2) & 3u), (bits & 16u) != 0};
 }
 
 struct Sample {
@@ -45,6 +49,9 @@ struct Sample {
     uint64_t noticeAt = 0;
     Region region = Region::Unknown;
     uint64_t leftAt = 0;
+    boundary::Position actor{};
+    uint32_t zone = UINT32_MAX;
+    boundary::Scene scene{};
 };
 
 struct Hud {
@@ -85,5 +92,6 @@ inline Hud make_hud(const Sample& sample, const Options& options, uint64_t now) 
 bool initialize(uint64_t game, uint64_t lua, uint64_t slot,
                 const std::atomic<uint64_t>& heartbeat) noexcept;
 Sample read(uint64_t now) noexcept;
+void set_boundary_polling(uint64_t engine, uint64_t game, bool active) noexcept;
 
 } // namespace artifactdecay

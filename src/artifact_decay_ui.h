@@ -10,6 +10,7 @@ inline bool draw_options(Options& options, bool disabled = false) {
     ImGui::BeginDisabled(disabled);
     changed |= ImGui::Checkbox("Entry/exit indicator##artifact_decay_show_region", &options.showRegion);
     changed |= ImGui::Checkbox("Scheduling alert##artifact_decay_show_scheduled", &options.showScheduled);
+    changed |= ImGui::Checkbox("Show nearby zone boundary##artifact_decay_boundary", &options.showBoundary);
 
     const char* countdown = "Off";
     switch (options.countdown) {

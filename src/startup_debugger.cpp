@@ -5,7 +5,8 @@
 
 namespace startup {
 bool install_at_load(PROCESS_INFORMATION& child, const wchar_t* library,
-                     const OnLibrary& install, std::string& error, DWORD timeoutMs) {
+                      const OnLibrary& install, std::string& error, DWORD timeoutMs,
+                      const wchar_t* earlierLibrary, const OnLibrary& earlier) {
     bool success = false, ended = false, firstBreakpoint = true;
     // Keep the debug-event process/thread handles valid until detach. Windows'
     // debugger bookkeeping can reuse these handles in DebugActiveProcessStop.
@@ -44,19 +45,24 @@ bool install_at_load(PROCESS_INFORMATION& child, const wchar_t* library,
                 const DWORD n = file ? GetFinalPathNameByHandleW(file,path,32768,FILE_NAME_NORMALIZED) : 0;
                 const wchar_t* name = std::wcsrchr(path,L'\\');
                 name = name ? name+1 : path;
-                if (n && n < 32768 && _wcsicmp(name,library)==0) {
+                const bool required = n && n < 32768 && _wcsicmp(name, library) == 0;
+                const bool observed = n && n < 32768 && earlier && earlierLibrary &&
+                    _wcsicmp(name, earlierLibrary) == 0;
+                if (required || observed) {
                     try {
-                        success = install(file,reinterpret_cast<uint64_t>(event.u.LoadDll.lpBaseOfDll),error);
+                        const auto base = reinterpret_cast<uint64_t>(event.u.LoadDll.lpBaseOfDll);
+                        const bool accepted = (required ? install : earlier)(file, base, error);
+                        success = required && accepted;
+                        callbackFailed = !accepted;
                     } catch (const std::exception& e) {
                         error = "Startup installation exception: " + std::string(e.what());
-                        success = false;
+                        callbackFailed = true;
                     } catch (...) {
                         error = "Unknown startup installation exception.";
-                        success = false;
+                        callbackFailed = true;
                     }
-                    callbackFailed = !success;
                     if (callbackFailed && error.empty()) error = "Startup installation callback rejected the target DLL.";
-                    if (!success) TerminateProcess(child.hProcess,1); // still debug-stopped
+                    if (callbackFailed) TerminateProcess(child.hProcess,1); // still debug-stopped
                 }
                 if (file) CloseHandle(file);
                 break;

@@ -659,6 +659,32 @@ namespace patcher {
 
         if (installAtLoad) {
             log_line(log, loadPatch + ": waiting for xrGame.dll's pre-initialization load event.");
+            const auto installWorld = [&](HANDLE file, uint64_t base, std::string& error) {
+                if (!decayCandidate || overlayRequest.decayWorldSlot) return true;
+                wchar_t path[32768]{};
+                const auto length = GetFinalPathNameByHandleW(file, path, std::size(path), FILE_NAME_NORMALIZED);
+                HeldFile rendererFile;
+                std::string reason;
+                BY_HANDLE_FILE_INFORMATION loaded{}, verified{};
+                if (!length || length >= std::size(path) ||
+                    !verify_file(std::wstring(path, length), artifactdecay::boundary::rendererHash, rendererFile, reason) ||
+                    !GetFileInformationByHandle(file, &loaded) ||
+                    !GetFileInformationByHandle(rendererFile.value, &verified) ||
+                    loaded.dwVolumeSerialNumber != verified.dwVolumeSerialNumber ||
+                    loaded.nFileIndexHigh != verified.nFileIndexHigh || loaded.nFileIndexLow != verified.nFileIndexLow) {
+                    log_line(log, "Artifact decay boundary: R2 image could not be verified.", true);
+                    return true;
+                }
+                const auto result = overlay::install_decay_world(pi.hProcess, rendererFile.value, base,
+                                                                 overlayRequest.decayWorldSlot, reason);
+                if (result == overlay::WorldInstall::Unsafe) {
+                    error = "Artifact decay boundary: " + reason;
+                    return false;
+                }
+                if (result == overlay::WorldInstall::Installed) overlayRequest.decayRenderer = base;
+                else log_line(log, "Artifact decay boundary: " + reason, true);
+                return true;
+            };
             const auto install = [&](HANDLE file, uint64_t xrBase, std::string& error) {
                 BY_HANDLE_FILE_INFORMATION expected{}, actual{};
                 if (!GetFileInformationByHandle(startupGameFile.value, &expected) ||
@@ -697,7 +723,8 @@ namespace patcher {
                     return false;
                 return !keyboardCandidate || keyboardlayout::install_game(pi.hProcess, gameBase, xrBase, error);
             };
-            if (!startup::install_at_load(pi, L"xrGame.dll", install, fatalError)) {
+            if (!startup::install_at_load(pi, L"xrGame.dll", install, fatalError, 20000,
+                                          decayCandidate ? L"xrRender_R2.dll" : nullptr, installWorld)) {
                 log_line(log, loadPatch + " failed: " + fatalError, true);
                 CloseHandle(pi.hThread); CloseHandle(pi.hProcess); return false;
             }
@@ -830,6 +857,15 @@ namespace patcher {
                     log_line(log, "Artifact decay unavailable: could not verify the loaded xrLua.dll.", true);
                 }
             }
+            if (!overlayRequest.decaySlot) {
+                overlayRequest.decayWorldSlot = 0;
+                overlayRequest.decayRenderer = 0;
+            }
+            if (decayCandidate)
+                log_line(log, overlayRequest.decayWorldSlot
+                    ? "Artifact decay boundary: verified R2 world pass."
+                    : "Artifact decay boundary unavailable: verified R2 world pass required.",
+                    !overlayRequest.decayWorldSlot);
             if (!overlayPayload.start_overlay(pi.hProcess, overlayRequest, fatalError)) {
                 log_line(log, "Overlay initialization failed: " + fatalError, true);
                 TerminateProcess(pi.hProcess, 1);

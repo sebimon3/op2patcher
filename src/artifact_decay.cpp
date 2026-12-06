@@ -28,8 +28,10 @@ static_assert(sizeof(DebugInfo) == 120 && offsetof(DebugInfo, source) == 32);
 constexpr int functionType = 6;
 constexpr int numberType = 3;
 constexpr int booleanType = 1;
+constexpr int stringType = 4;
 constexpr int registryIndex = -10000;
 constexpr uint64_t sampleInterval = 200;
+constexpr uint64_t boundaryInterval = 50;
 constexpr uint64_t sampleTimeout = 1500;
 
 using BinderCall = int (*)(Lua*, int, int);
@@ -40,12 +42,14 @@ struct LuaApi {
     int (*type)(Lua*, int);
     int (*getInfo)(Lua*, const char*, DebugInfo*);
     void (*pushValue)(Lua*, int);
+    void (*pushBoolean)(Lua*, int);
     void (*pushLight)(Lua*, void*);
     void (*rawGet)(Lua*, int);
     int (*loadBuffer)(Lua*, const char*, size_t, const char*);
     int (*protectedCall)(Lua*, int, int, int);
     double (*toNumber)(Lua*, int);
     int (*toBoolean)(Lua*, int);
+    const char* (*toString)(Lua*, int, size_t*);
     const void* (*toPointer)(Lua*, int);
 };
 
@@ -54,6 +58,9 @@ BinderCall original = nullptr;
 const std::atomic<uint64_t>* hostHeartbeat = nullptr;
 ipc::Channel<Sample> samples;
 std::atomic<bool> enabled{false};
+std::atomic<bool> boundaryPolling{false};
+std::atomic<uint64_t> boundaryEngine{0};
+std::atomic<uint64_t> boundaryGame{0};
 std::atomic_flag sampling = ATOMIC_FLAG_INIT;
 DWORD actorThread = 0;
 Lua* lastState = nullptr;
@@ -74,6 +81,7 @@ bool resolve_lua(HMODULE module) {
         bind(lua.getTop, module, "lua_gettop") && bind(lua.setTop, module, "lua_settop") &&
         bind(lua.checkStack, module, "lua_checkstack") && bind(lua.type, module, "lua_type") &&
         bind(lua.getInfo, module, "lua_getinfo") && bind(lua.pushValue, module, "lua_pushvalue") &&
+        bind(lua.pushBoolean, module, "lua_pushboolean") && bind(lua.toString, module, "lua_tolstring") &&
         bind(lua.pushLight, module, "lua_pushlightuserdata") && bind(lua.rawGet, module, "lua_rawget") &&
         bind(lua.loadBuffer, module, "luaL_loadbuffer") && bind(lua.protectedCall, module, "lua_pcall") &&
         bind(lua.toNumber, module, "lua_tonumber") && bind(lua.toBoolean, module, "lua_toboolean") &&
@@ -98,7 +106,24 @@ bool game_time(double value) {
     return std::isfinite(value) && value >= 0.0 && value <= 9007199254740991.0;
 }
 
-Sample poll(Lua* state, int top, uint64_t now, uint64_t& nextDeadline, const void*& timer) {
+void sample_boundary(Lua* state, Sample& result) {
+    if (lua.type(state, -4) != stringType || lua.type(state, -3) != numberType ||
+        lua.type(state, -2) != numberType || lua.type(state, -1) != numberType) return;
+    size_t length = 0;
+    const char* level = lua.toString(state, -4, &length);
+    if (!level) return;
+    const double x = lua.toNumber(state, -3), y = lua.toNumber(state, -2), z = lua.toNumber(state, -1);
+    if (!(std::abs(x) < 100000.0 && std::abs(y) < 100000.0 && std::abs(z) < 100000.0)) return;
+    for (uint32_t i = 0; i < std::size(boundary::zones); ++i) {
+        if (boundary::zones[i].level != std::string_view(level, length)) continue;
+        result.actor = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
+        result.zone = i;
+        return;
+    }
+}
+
+Sample poll(Lua* state, int top, uint64_t now, bool wantBoundary,
+            uint64_t& nextDeadline, const void*& timer) {
     Sample result{State::Unavailable, Cause::Unknown, 0, now, 0};
     lua.pushLight(state, &registryKey);
     lua.rawGet(state, registryIndex);
@@ -112,20 +137,23 @@ Sample poll(Lua* state, int top, uint64_t now, uint64_t& nextDeadline, const voi
     }
 
     lua.pushValue(state, top - 1); // active binder is the first argument of the stock call
-    if (lua.protectedCall(state, 1, 6, 0) != 0 || lua.type(state, -6) != numberType)
+    constexpr int returned = 10;
+    lua.pushBoolean(state, wantBoundary);
+    if (lua.protectedCall(state, 2, returned, 0) != 0 || lua.type(state, -returned) != numberType)
         return result;
-    if (lua.type(state, -2) == booleanType)
-        result.region = lua.toBoolean(state, -2) ? Region::Inside : Region::Outside;
-    timer = lua.toPointer(state, -1);
-    const auto kind = lua.toNumber(state, -6);
+    if (wantBoundary) sample_boundary(state, result);
+    if (lua.type(state, -6) == booleanType)
+        result.region = lua.toBoolean(state, -6) ? Region::Inside : Region::Outside;
+    timer = lua.toPointer(state, -5);
+    const auto kind = lua.toNumber(state, -10);
     if (kind == 1) result.state = State::Idle;
-    if (kind != 2 || lua.type(state, -5) != numberType || lua.type(state, -4) != numberType ||
-        lua.type(state, -3) != numberType) return result;
+    if (kind != 2 || lua.type(state, -9) != numberType || lua.type(state, -8) != numberType ||
+        lua.type(state, -7) != numberType) return result;
 
-    const auto deadline = lua.toNumber(state, -5);
-    const auto clock = lua.toNumber(state, -4);
+    const auto deadline = lua.toNumber(state, -9);
+    const auto clock = lua.toNumber(state, -8);
     if (!game_time(deadline) || !game_time(clock)) return result;
-    const auto cause = lua.toNumber(state, -3);
+    const auto cause = lua.toNumber(state, -7);
     result.state = State::Pending;
     if (cause == 1) result.cause = Cause::Restrictor;
     if (cause == 2) result.cause = Cause::Retry;
@@ -143,11 +171,13 @@ void observe(Lua* state, int arguments, int results) {
         ~Release() { sampling.clear(std::memory_order_release); }
     } release;
     const auto thread = GetCurrentThreadId();
-    if ((actorThread && thread != actorThread) || recent(now, lastPoll, sampleInterval - 1)) return;
+    const bool wantBoundary = boundaryPolling.load(std::memory_order_acquire);
+    const auto interval = wantBoundary ? boundaryInterval : sampleInterval;
+    if ((actorThread && thread != actorThread) || recent(now, lastPoll, interval - 1)) return;
     const auto top = lua.getTop(state);
     // The other caller of the stock template passes an integer to
     // on_state_change. Only the local actor binder's script may publish.
-    if (top < 3 || lua.type(state, top - 2) != functionType || !lua.checkStack(state, 8)) return;
+    if (top < 3 || lua.type(state, top - 2) != functionType || !lua.checkStack(state, 12)) return;
     DebugInfo debug{};
     lua.pushValue(state, top - 2);
     const bool actorScript = lua.getInfo(state, ">S", &debug) && is_actor_script(debug.source);
@@ -157,7 +187,10 @@ void observe(Lua* state, int arguments, int results) {
     lastPoll = now;
     uint64_t nextDeadline = 0;
     const void* timer = nullptr;
-    auto sample = poll(state, top, now, nextDeadline, timer);
+    const auto scene = wantBoundary ? boundary::gameplay_scene(boundaryEngine.load(std::memory_order_relaxed),
+        boundaryGame.load(std::memory_order_relaxed), thread) : boundary::Scene{};
+    auto sample = poll(state, top, now, bool(scene), nextDeadline, timer);
+    if (sample.zone != UINT32_MAX) sample.scene = scene;
     lua.setTop(state, top);
     const bool continuous = state == lastState && timer && timer == lastTimer &&
         recent(now, lastSample.sampledAt, sampleTimeout);
@@ -203,6 +236,14 @@ Sample read(uint64_t now) noexcept {
     uint32_t ticket = 0;
     if (samples.read(result, ticket) && recent(now, result.sampledAt, sampleTimeout)) return result;
     return {State::Unavailable};
+}
+
+void set_boundary_polling(uint64_t engine, uint64_t game, bool active) noexcept {
+    if (active && !boundaryPolling.load(std::memory_order_relaxed)) {
+        boundaryEngine.store(engine, std::memory_order_relaxed);
+        boundaryGame.store(game, std::memory_order_relaxed);
+    }
+    boundaryPolling.store(active, std::memory_order_release);
 }
 
 } // namespace artifactdecay

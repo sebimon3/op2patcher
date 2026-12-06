@@ -283,6 +283,24 @@ auto stock_call(uint32_t site, uint32_t target) {
 } // namespace
 
 namespace overlay {
+WorldInstall install_decay_world(HANDLE child, HANDLE file, uint64_t renderer,
+                                 uint64_t& slot, std::string& error) {
+    using namespace artifactdecay::boundary;
+    slot = 0;
+    if (!verify_renderer(child, file, renderer, 0x25290, 0x24690, 0x93) ||
+        !verify_renderer(child, file, renderer, 0x73000, 0x72400, 0x19d)) {
+        error = "Native R2 forward pass did not match the verified image.";
+        return WorldInstall::Unsupported;
+    }
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto relay = direct_relay(system.dwPageSize, renderer + sortedHud);
+    if (!install_code(child, renderer, worldCall, stock_call(worldCall, sortedHud),
+                      relay.data(), relay.size(), system.dwPageSize, slot, error))
+        return WorldInstall::Unsafe;
+    return WorldInstall::Installed;
+}
+
 bool install_decay(HANDLE child, HANDLE file, uint64_t game, uint64_t& slot, std::string& error) {
     constexpr uint32_t binderProxy = 0x1ea7a0;
     constexpr uint32_t updateWrapper = 0x767ea0;
