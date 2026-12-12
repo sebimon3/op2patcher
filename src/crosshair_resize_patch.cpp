@@ -8,6 +8,7 @@
 #include "crosshair_spread_code.h"
 #include "crosshair_settings.h"
 #include "head_bob.h"
+#include "quickload.h"
 #include "near_code_allocation.h"
 #include "overlay_install.h"
 #include "source_movement.h"
@@ -281,6 +282,85 @@ auto stock_call(uint32_t site, uint32_t target) {
     return call;
 }
 } // namespace
+
+namespace quickload {
+Install install(HANDLE child, HANDLE file, HANDLE engineFile, HANDLE rendererFile,
+                InitRequest& request, std::string& error) {
+    if (request.renderer &&
+        (!verify_renderer(child, rendererFile, request.renderer, 0x34ce0, 0x340e0, 0x14e6) ||
+         !verify_renderer(child, engineFile, request.engine, 0xcd2b3, 0xcc6b3, 0x59) ||
+         !verify_renderer(child, engineFile, request.engine, 0x6d9e0, 0x6cde0, 0x19a))) {
+        error = "loading texture instructions differ from the verified images";
+        return Install::Unavailable;
+    }
+    if (!verify_renderer(child, engineFile, request.engine, 0xad270, 0xac670, 12) ||
+        !verify_renderer(child, engineFile, request.engine, 0xad740, 0xacb40, 32) ||
+        !verify_renderer(child, engineFile, request.engine, 0xae41a, 0xad81a, 0x29) ||
+        !verify_renderer(child, engineFile, request.engine, 0x6d7a6, 0x6cba6, 0x2c) ||
+        !verify_renderer(child, engineFile, request.engine, 0xae518, 0xad918, 0x33) ||
+        !verify_renderer(child, engineFile, request.engine, 0x6d940, 0x6cd40, 0x99)) {
+        error = "frame, PreCache or LoadEnd instructions differ from the locked executable";
+        return Install::Unavailable;
+    }
+    const auto game = request.game;
+    struct Range { uint32_t start, size; };
+    // Both same-level calls, both six-pass loops, the restriction call chain
+    // and shared_str helpers must match before publishing the first relay.
+    constexpr Range ranges[] = {
+        {0x7d87c5, 0x49}, {0x7ca2e0, 0x269}, {0x7d5240, 0x43a}, {0x99f8c0, 0x28d},
+        {0x930c00, 0x20}, {0x62b230, 0x3df}, {0x610b09, 5}, {0x629dd1, 5},
+        {0x628c4c, 0x83}, {0xb7e00, 0x335}, {0x87f0, 0x100}, {0x3ca70, 0x60},
+        {0x662360, 0x719}, {0x6615a0, 0x653}, {0x1cfc0, 0x137}, {0x1ea70, 0xab},
+        {0x7a8262, 0x59}, {0x7a8690, 0x28c},
+        {0x3461a0, 0xe0}, {0x3463a0, 0x1a4}, {0x886a90, 0x143}, {0x9d3b80, 0xd7a},
+        {0x7b4d40, 0x39}, {0x47fe50, 0xa1},
+        {0x7ce976, 0x7b}, {0x7cf310, 0x185}, {0x7d4bf0, 0x10b},
+        {0xc3ca0, 0x1a8}, {0x62ca80, 0x883}, {0x73740, 0xfc},
+        {0x731b0, 0xed}, {0x9a4b0, 0x463}, {0xc2150, 0xf5}, {0x3811c0, 0x2e7}
+    };
+    for (auto r : ranges) {
+        if (!verify_renderer(child, file, game, r.start, r.start - 0xc00, r.size)) {
+            error = "live quickload instructions differ from the locked game DLL";
+            return Install::Unavailable;
+        }
+    }
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto page = system.dwPageSize;
+    for (size_t i = 0; i < (request.renderer ? Count : LoadBegin); ++i) {
+        const auto site = sites[i];
+        const auto image = i >= Decode ? request.renderer : engine_site(i) ? request.engine : game;
+        const auto publish = [&](const auto& stock, const auto& code) {
+            return install_code(child, image, site.call, stock, code.data(), code.size(),
+                                page, request.slots[i], error);
+        };
+        if (i == RegisterObject) {
+            constexpr std::array<uint8_t, 6> call{0xff,0x90,0xc0,1,0,0};
+            auto code = direct_relay(page, 0);
+            constexpr std::array<uint8_t, 6> fallback{0xff,0xa0,0xc0,1,0,0};
+            std::copy(fallback.begin(), fallback.end(), code.begin() + 12);
+            if (!publish(call, code)) return Install::Unsafe;
+            continue;
+        }
+        if (i == Texture) {
+            // Inactive fallback retains the original virtual dispatch.
+            constexpr std::array<uint8_t, 6> call{0x48,0x8b,0x01,0xff,0x50,0x38};
+            auto code = direct_relay(page, 0);
+            constexpr std::array<uint8_t, 6> fallback{0x48,0x8b,0x01,0xff,0x60,0x38};
+            std::copy(fallback.begin(), fallback.end(), code.begin() + 12);
+            if (!publish(call, code)) return Install::Unsafe;
+        } else if (site.imported) {
+            std::array<uint8_t, 6> call{0xff, 0x15};
+            const uint32_t displacement = site.target - site.call - 6;
+            std::memcpy(call.data() + 2, &displacement, 4);
+            if (!publish(call, imported_relay(page, image + site.target))) return Install::Unsafe;
+        } else if (!publish(stock_call(site.call, site.target), direct_relay(page, image + site.target))) {
+            return Install::Unsafe;
+        }
+    }
+    return Install::Installed;
+}
+} // namespace quickload
 
 namespace overlay {
 WorldInstall install_decay_world(HANDLE child, HANDLE file, uint64_t renderer,

@@ -33,5 +33,6 @@ namespace patcher {
         const overlay::LaunchOptions* overlayOptions = nullptr,
         const thirdperson::Settings* viewSettings = nullptr,
         thirdperson::LiveSession* viewLive = nullptr,
-        float sourceAirAcceleration = sourcemovement::airAcceleration);
+        float sourceAirAcceleration = sourcemovement::airAcceleration,
+        std::string* quickloadStatus = nullptr);
 }

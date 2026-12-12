@@ -1,4 +1,5 @@
 #include "patcher.h"
+#include "quickload_environment.h"
 #include "artifact_decay.h"
 #include "game_module_snapshot.h"
 #include "wide_fov_patch.h"
@@ -418,7 +419,9 @@ namespace patcher {
                            const crosshair::LaunchOptions* crosshairOptions,
                              const overlay::LaunchOptions* overlayOptions,
                              const thirdperson::Settings* viewSettings,
-                             thirdperson::LiveSession* viewLive, float sourceAirAcceleration) {
+                             thirdperson::LiveSession* viewLive, float sourceAirAcceleration,
+                             std::string* quickloadStatus) {
+        if (quickloadStatus) quickloadStatus->clear();
         if (childProcess) *childProcess = nullptr;
         if (childPid) *childPid = 0;
         if (dynamicFovInstalled) *dynamicFovInstalled = false;
@@ -440,6 +443,19 @@ namespace patcher {
         const bool keyboardCandidate = selected_type("keyboard_layout");
         const bool thirdPersonCandidate = selected_type("third_person");
         const bool headBobCandidate = selected_type("zero_head_bob");
+        bool quickCandidate = selected_type(quickload::patchId);
+        quickload::InitRequest quickRequest;
+        crosshairfallback::Payload quickPayload;
+        const auto disableQuickload = [&](const std::string& reason) {
+            quickCandidate = false;
+            const auto message = "Quickload unavailable: " + reason;
+            log_line(log, message, true);
+            if (quickloadStatus) *quickloadStatus = message;
+        };
+        if (quickCandidate) {
+            std::string reason;
+            if (!quickPayload.verify(reason, quickload::initExport)) disableQuickload(reason);
+        }
         const bool decayRequested = selected_type(artifactdecay::patchId);
         bool decayCandidate = decayRequested && overlayOptions;
         if (decayRequested && !decayCandidate)
@@ -481,11 +497,11 @@ namespace patcher {
         crosshair::LiveSession liveSession;
         const int requiredLoadPatchCount = keyboardCandidate + reticleCandidate + thirdPersonCandidate +
             headBobCandidate + sourceMovementCandidate;
-        const int loadPatchCount = requiredLoadPatchCount + decayCandidate;
+        const int loadPatchCount = requiredLoadPatchCount + decayCandidate + quickCandidate;
         const std::string loadPatch = loadPatchCount > 1 ? "Game patches" :
             keyboardCandidate ? "Keyboard layout patch" : thirdPersonCandidate ? "Better third person" :
             headBobCandidate ? "Fix zero head bob" : sourceMovementCandidate ? "Source movement" :
-            decayCandidate ? "Artifact decay" : "Crosshair";
+            decayCandidate ? "Artifact decay" : quickCandidate ? "Quickload" : "Crosshair";
         crosshairfallback::Payload reticlePayload;
         crosshairfallback::Payload overlayPayload;
         crosshairfallback::Payload thirdPersonPayload;
@@ -519,10 +535,13 @@ namespace patcher {
             log_line(log, "Dynamic FOV unavailable: " + why, true);
         };
         HeldFile engineFile, startupGameFile; std::string verificationError;
-        if (loadPatchCount) {
-            if (!verify_file(exePath, widefov::kEngineHash, engineFile, verificationError)) {
+        if (loadPatchCount && !verify_file(exePath, widefov::kEngineHash, engineFile, verificationError)) {
+            if (requiredLoadPatchCount || decayCandidate) {
                 fatalError = loadPatch + ": " + verificationError; return false;
             }
+            disableQuickload(verificationError);
+        }
+        if (requiredLoadPatchCount || decayCandidate || quickCandidate) {
             // Use the same Win32 ANSI path semantics as CreateProcessA and
             // verify_file(string), rather than mixing in filesystem UTF-8.
             DWORD length = GetFullPathNameA(exePath.c_str(), 0, nullptr, nullptr);
@@ -539,11 +558,15 @@ namespace patcher {
                     fatalError = loadPatch + ": " + verificationError;
                     return false;
                 }
-                log_line(log, "Artifact decay unavailable: " + verificationError, true);
+                if (quickCandidate) disableQuickload(verificationError);
+                if (decayCandidate) log_line(log, "Artifact decay unavailable: " + verificationError, true);
                 decayCandidate = false;
             }
         }
-        const bool installAtLoad = requiredLoadPatchCount || decayCandidate;
+        std::vector<wchar_t> quickEnvironment;
+        if (quickCandidate && !quickload::child_environment(quickEnvironment))
+            disableQuickload("Cannot prepare the game launch environment.");
+        const bool installAtLoad = requiredLoadPatchCount || decayCandidate || quickCandidate;
         if (fovCandidate && !installAtLoad && !verify_file(exePath, widefov::kEngineHash, engineFile, verificationError))
             disableFov(verificationError);
         if (loadRenderer && !reticlePayload.verify(fatalError)) return false;
@@ -571,8 +594,10 @@ namespace patcher {
         std::vector<char> cmdline(exePath.begin(), exePath.end());
         cmdline.push_back('\0');
         const char* cwd = workingDir.empty() ? nullptr : workingDir.c_str();
+        const DWORD flags = CREATE_SUSPENDED | (installAtLoad ? DEBUG_ONLY_THIS_PROCESS : 0)
+                            | (quickCandidate ? CREATE_UNICODE_ENVIRONMENT : 0);
         if (!CreateProcessA(exePath.c_str(), cmdline.data(), nullptr, nullptr, FALSE,
-                            CREATE_SUSPENDED | (installAtLoad ? DEBUG_ONLY_THIS_PROCESS : 0), nullptr, cwd, &si, &pi)) {
+                            flags, quickCandidate ? quickEnvironment.data() : nullptr, cwd, &si, &pi)) {
             fatalError = "CreateProcess failed (Win32 error " + std::to_string(GetLastError()) + ").";
             return false;
         }
@@ -633,6 +658,7 @@ namespace patcher {
             } else if (type == "memory") {
                 deferred.push_back(&def);
             } else if (type == "keyboard_layout" || type == "third_person" || type == "zero_head_bob" ||
+                       type == quickload::patchId ||
                        type == "source_air_strafing" || type == "source_bunny_hopping" ||
                        type == "source_hold_to_hop" || type == artifactdecay::patchId) {
                 // Verified startup patches are installed outside this loop.
@@ -659,11 +685,14 @@ namespace patcher {
 
         if (installAtLoad) {
             log_line(log, loadPatch + ": waiting for xrGame.dll's pre-initialization load event.");
+            HeldFile rendererFile;
             const auto installWorld = [&](HANDLE file, uint64_t base, std::string& error) {
-                if (!decayCandidate || overlayRequest.decayWorldSlot) return true;
+                if (quickRequest.renderer || overlayRequest.decayWorldSlot) {
+                    error = "Repeated R2 renderer load during startup.";
+                    return false;
+                }
                 wchar_t path[32768]{};
                 const auto length = GetFinalPathNameByHandleW(file, path, std::size(path), FILE_NAME_NORMALIZED);
-                HeldFile rendererFile;
                 std::string reason;
                 BY_HANDLE_FILE_INFORMATION loaded{}, verified{};
                 if (!length || length >= std::size(path) ||
@@ -672,9 +701,11 @@ namespace patcher {
                     !GetFileInformationByHandle(rendererFile.value, &verified) ||
                     loaded.dwVolumeSerialNumber != verified.dwVolumeSerialNumber ||
                     loaded.nFileIndexHigh != verified.nFileIndexHigh || loaded.nFileIndexLow != verified.nFileIndexLow) {
-                    log_line(log, "Artifact decay boundary: R2 image could not be verified.", true);
+                    log_line(log, "R2 image could not be verified; renderer features unavailable.", true);
                     return true;
                 }
+                if (quickCandidate) quickRequest.renderer = base;
+                if (!decayCandidate) return true;
                 const auto result = overlay::install_decay_world(pi.hProcess, rendererFile.value, base,
                                                                  overlayRequest.decayWorldSlot, reason);
                 if (result == overlay::WorldInstall::Unsafe) {
@@ -695,6 +726,19 @@ namespace patcher {
                     return false;
                 }
                 reticleGameBase = xrBase;
+                if (quickCandidate) {
+                    quickRequest.game = xrBase;
+                    quickRequest.engine = gameBase;
+                    quickRequest.thread = pi.dwThreadId;
+                    std::string reason;
+                    const auto result = quickload::install(pi.hProcess, startupGameFile.value, engineFile.value,
+                                                           rendererFile.value, quickRequest, reason);
+                    if (result == quickload::Install::Unsafe) {
+                        error = "Quickload: " + reason;
+                        return false;
+                    }
+                    if (result == quickload::Install::Unavailable) disableQuickload(reason);
+                }
                 headBobRequest.game = xrBase;
                 if (!crosshairresize::install_options(pi.hProcess, startupGameFile.value, xrBase,
                         unarmedScaleExponent, liveAddress, texture != nullptr, unarmedTextureSlot, error))
@@ -724,7 +768,7 @@ namespace patcher {
                 return !keyboardCandidate || keyboardlayout::install_game(pi.hProcess, gameBase, xrBase, error);
             };
             if (!startup::install_at_load(pi, L"xrGame.dll", install, fatalError, 20000,
-                                          decayCandidate ? L"xrRender_R2.dll" : nullptr, installWorld)) {
+                                          (decayCandidate || quickCandidate) ? L"xrRender_R2.dll" : nullptr, installWorld)) {
                 log_line(log, loadPatch + " failed: " + fatalError, true);
                 CloseHandle(pi.hThread); CloseHandle(pi.hProcess); return false;
             }
@@ -750,6 +794,34 @@ namespace patcher {
                 if (live) log_line(log, "Crosshair: live Armed profile and Unarmed scale enabled.");
                 if (texture) log_line(log, "Unarmed reticle: exported DDS loaded for the native quad.");
             }
+            HeldFile quickCore;
+            HeldFile quickLua;
+            if (quickCandidate) {
+                std::wstring path;
+                size_t size = 0;
+                if (!module_base_toolhelp(pi.dwProcessId, "xrLua.dll", quickRequest.lua, size, path) ||
+                    !verify_file(path, "F47CA5E91B5FBFD859A271E28FCE35D337DE0D19035F7BF70C44790270F8D6AC",
+                                 quickLua, verificationError))
+                    disableQuickload("unverified script runtime");
+            }
+            if (quickCandidate) {
+                constexpr char coreHash[] = "F2F92E1771960B2BAD083A0DF338CF2D5E6C45A68C25045A3BFF2879F6D071CC";
+                std::wstring path;
+                size_t size = 0;
+                LARGE_INTEGER offset{};
+                offset.QuadPart = 0x22800;
+                unsigned char disk[0xdf], liveDecoder[sizeof(disk)];
+                DWORD read = 0;
+                SIZE_T copied = 0;
+                if (!module_base_toolhelp(pi.dwProcessId, "xrCore.dll", quickRequest.core, size, path) ||
+                    !verify_file(path, coreHash, quickCore, verificationError) ||
+                    !SetFilePointerEx(quickCore.value, offset, nullptr, FILE_BEGIN) ||
+                    !ReadFile(quickCore.value, disk, sizeof(disk), &read, nullptr) || read != sizeof(disk) ||
+                    !ReadProcessMemory(pi.hProcess, reinterpret_cast<void*>(quickRequest.core + 0x23400),
+                                       liveDecoder, sizeof(disk), &copied) || copied != sizeof(disk) ||
+                    std::memcmp(disk, liveDecoder, sizeof(disk)))
+                    disableQuickload("could not verify the loaded xrCore normal decoder");
+            }
             const char* failedPayload = nullptr;
             if (thirdPersonCandidate && !thirdPersonPayload.start_third_person(pi.hProcess, thirdPersonRequest, fatalError))
                 failedPayload = "Better third person";
@@ -758,6 +830,8 @@ namespace patcher {
             else if (sourceMovementCandidate &&
                      !sourceMovementPayload.start_source_movement(pi.hProcess, sourceMovementRequest, fatalError))
                 failedPayload = "Source movement";
+            else if (quickCandidate && !quickPayload.start_quickload(pi.hProcess, quickRequest, fatalError))
+                failedPayload = "Quickload";
             if (failedPayload) {
                 fatalError = std::string(failedPayload) + ": " + fatalError;
                 log_line(log, fatalError, true);
@@ -777,6 +851,17 @@ namespace patcher {
                 if (sourceMovementRequest.features & sourcemovement::BunnyHopping)
                     log_line(log, sourceMovementRequest.features & sourcemovement::HoldToHop ?
                              "Source movement: hold-to-hop selected." : "Source movement: timed hops selected.");
+            }
+            if (quickCandidate) {
+#if defined(OP2_QUICKLOAD_SHADOW) && !defined(OP2_QUICKLOAD_SCRIPT_TRIAL)
+                const std::string message = "Quickload: native hooks verified. Script comparison armed; stock results only.";
+#else
+                const std::string message = quickRequest.renderer ?
+                    "Quickload: native hooks active. Only matching scripts and R2 textures are accelerated." :
+                    "Quickload: native hooks active. Only matching scripts are accelerated. Stock textures (verified R2 unavailable).";
+#endif
+                log_line(log, message);
+                if (quickloadStatus) *quickloadStatus = message;
             }
             log_line(log, "Startup debugger detached.");
         } else if (ResumeThread(pi.hThread) == (DWORD)-1) {

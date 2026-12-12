@@ -8,6 +8,17 @@ enable_language(ASM_MASM RC)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+option(OP2_QUICKLOAD_SHADOW "Private stock-authoritative script comparisons" OFF)
+option(OP2_QUICKLOAD_SCRIPT_TRIAL "Private accelerated script trial" OFF)
+if(OP2_QUICKLOAD_SCRIPT_TRIAL)
+    if(OP2_QUICKLOAD_SHADOW)
+        message(FATAL_ERROR "Choose either script trial or stock comparisons")
+    endif()
+    add_compile_definitions(OP2_QUICKLOAD_SCRIPT_TRIAL OP2_QUICKLOAD_SHADOW)
+endif()
+if(OP2_QUICKLOAD_SHADOW)
+    add_compile_definitions(OP2_QUICKLOAD_SHADOW)
+endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 set(imgui third_party/imgui-1.93.0)
@@ -16,6 +27,7 @@ set(crosshair_common
 set(ui_common src/style.cpp src/hotkeys.cpp src/crosshair_appearance_ui.cpp src/third_person_ui.cpp)
 
 add_library(op2_armed_reticle SHARED
+    src/quickload_runtime.cpp
     src/crosshair_armed_entry.asm src/crosshair_armed_frame.cpp src/crosshair_armed_payload.cpp
     src/crosshair_fallback_render.cpp ${crosshair_common}
     src/overlay_runtime.cpp src/overlay_graphics.cpp src/overlay_panel.cpp src/artifact_decay.cpp
@@ -25,7 +37,7 @@ add_library(op2_armed_reticle SHARED
     ${imgui}/backends/imgui_impl_dx9.cpp)
 set_target_properties(op2_armed_reticle PROPERTIES OUTPUT_NAME op2launcher)
 target_include_directories(op2_armed_reticle PRIVATE ${imgui})
-target_link_libraries(op2_armed_reticle PRIVATE user32 imm32)
+target_link_libraries(op2_armed_reticle PRIVATE user32 imm32 bcrypt psapi)
 option(OP2_SOURCE_HOP_DIAGNOSTICS "Record private Source hop handoff telemetry" OFF)
 if(OP2_SOURCE_HOP_DIAGNOSTICS)
     target_compile_definitions(op2_armed_reticle PRIVATE OP2_SOURCE_HOP_DIAGNOSTICS)

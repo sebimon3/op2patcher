@@ -203,6 +203,12 @@ bool Payload::start_third_person(HANDLE child, const thirdperson::InitRequest& r
                           request.slots.data(), request.slots.size(), error, true);
 }
 
+bool Payload::start_quickload(HANDLE child, const quickload::InitRequest& request, std::string& error) const {
+    return start_verified(child, &request, sizeof(request), quickload::initialized,
+                          request.slots.data(), request.renderer ? quickload::Count : quickload::LoadBegin,
+                          error, true);
+}
+
 bool Payload::start_head_bob(HANDLE child, const headbob::InitRequest& request, std::string& error) const {
     return start_verified(child, &request, sizeof(request), headbob::initialized, &request.slot, 1, error);
 }

@@ -1355,6 +1355,7 @@ static void handle_launch_request(const std::vector<std::string>& selected) {
     DWORD childPid = 0;
     bool fovInstalled = false;
     bool fovControllerAttached = false;
+    std::string quickloadStatus;
     std::string fovWarning;
     overlay::LaunchOptions overlayOptions{&g_overlay};
     std::copy(g_overlayHotkey.keys.begin(), g_overlayHotkey.keys.end(), overlayOptions.hotkey.begin());
@@ -1363,7 +1364,7 @@ static void handle_launch_request(const std::vector<std::string>& selected) {
         &childProcess, &childPid, wantFov, &fovInstalled, &fovWarning,
         unarmedScale, armedProfile, options,
         g_overlayHotkey.keys.empty() ? nullptr : &overlayOptions, &g_viewSettings, &g_viewLive,
-        g_sourceAirAcceleration);
+        g_sourceAirAcceleration, &quickloadStatus);
     g_unarmedScaleInstalled = ok ? unarmedScale : 0;
     g_unarmedTextureInstalled = ok && request.texture;
     HANDLE fovProcess = nullptr;
@@ -1402,7 +1403,8 @@ static void handle_launch_request(const std::vector<std::string>& selected) {
     }
     save_config();
     if (ok) {
-        set_status("Launched with " + std::to_string(launch_patch_count()) + " patch(es)." +
+        set_status("Launched with " + std::to_string(launch_patch_count()) + " patch(es) selected." +
+            (quickloadStatus.empty() ? "" : " " + quickloadStatus) +
             (fovControllerAttached ? " Dynamic FOV control attached." : "") +
             (g_unarmedScaleInstalled != 0 || g_crosshairLive.active() || g_unarmedTextureInstalled
                 ? " Reticle patch installed." : ""));
