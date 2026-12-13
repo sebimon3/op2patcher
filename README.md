@@ -19,7 +19,7 @@ Do note that while all features have been tested to work, they have not been tes
 
 While none of the features modify your saved game in any way (You can revert to playing the game without the launcher at any time), enabling some features may randomly break the game or make parts of the game either easier or impossible.
 
-To use the Wiki starting from 0.8.0, you will need to download the separate release asset containing the CEF runtime. Put the wiki folder next to op2_launcher.exe. This is about 300MB when unzipped and not required if you do not intend on using that feature.
+To use the Wiki starting from 0.8.0, you will need to download the separate release asset containing the CEF runtime. Put the wiki folder next to op2_launcher.exe. This is about 400MB when unzipped and not required if you do not intend on using that feature.
 
 # Build
 Requires: msvc, cmake 4.2+
