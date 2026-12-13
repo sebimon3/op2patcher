@@ -101,6 +101,12 @@
     "type": "pda_wiki"
   },
   {
+    "id": "pda_notes",
+    "name": "PDA Notes",
+    "description": "Write notes and checklists in the PDA. Shared across saves in notes.json beside the launcher. Applies next launch.",
+    "type": "pda_notes"
+  },
+  {
     "id": "quickload",
     "name": "Accelerated quickload (experimental)",
     "description": "Speeds up repeated loads on the current level. Applies next launch.",

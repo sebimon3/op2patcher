@@ -223,6 +223,8 @@ void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {
     draw_startup_checkbox(busy, PdaWiki, "PDA Wiki (experimental)");
     if (haveView_ && (latest_.availablePatches & PdaWiki))
         text_wrapped("Preloads Fandom at game launch. Closes after 30 minutes outside Wiki.");
+    draw_startup_checkbox(busy, PdaNotes, "PDA Notes");
+    text_wrapped("Notes and checklists are shared across saves in notes.json beside the launcher.");
 
     ImGui::SeparatorText("Artifact decay");
     draw_startup_checkbox(busy, ArtifactDecay, "Enable artifact decay readout##artifact_decay_master");

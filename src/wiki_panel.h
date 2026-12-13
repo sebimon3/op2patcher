@@ -17,9 +17,10 @@ struct Cursor {
     float x = 0, y = 0;
     bool visible = false;
     static constexpr int count = 7;
-    Tab tabs[count]{}, wiki{};
+    Tab tabs[count]{}, wiki{}, notes{};
     int current = -1;
-    bool over_tab() const { return visible && wiki.contains(x,y); }
+    bool over_tab() const { return visible && (wiki.contains(x,y) || notes.contains(x,y)); }
+    bool over_notes() const { return visible && notes.contains(x,y); }
     int native_tab() const {
         if (visible) for (int i=0; i<count; ++i)
             if (tabs[i].contains(x,y)) return i;
@@ -54,15 +55,20 @@ struct Layout {
 class Panel {
 public:
     bool active = false;
+    bool showingNotes = false;
+    bool pressing = false;
     Cursor cursor{};
     int selection = -1;
-    void open(float w, float h) {
+    void open(float w, float h, bool notes = false) {
         layout_ = Layout(w,h);
+        showingNotes = notes;
         active = true;
     }
     void close() {
         disconnect();
         active = false;
+        showingNotes = false;
+        pressing = false;
         selection = -1;
         down_ = false;
         cursor = {};

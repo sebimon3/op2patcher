@@ -99,13 +99,13 @@ public:
         // owes any queued deliveries and must gate rearming on that drain.
         if (phase_ == Phase::Open) phase_ = Phase::Closing;
     }
-    void set_scan_to_vk(const ScanToVk& mapping) {
+    void set_scan_to_vk(const ScanToVk& mapping, bool editing = false) {
         if (mapping == scan_to_vk_) return;
         scan_to_vk_ = mapping;
         // Keep stock dispatch while closed. A scan that changed meaning
         // cannot become a new chord edge or arm while a bound key is held.
         rebuild_logical_keys();
-        request_close();
+        if (!editing) request_close();
     }
 
     // After a clean, drained keyboard read, discard missing releases from
@@ -144,7 +144,7 @@ public:
                    bool host_available, bool physical_all_up,
                    RoutedEvent* output, std::size_t output_capacity,
                    std::uint64_t now = 0, bool mouse_recovering = false,
-                   bool open_reader = false, bool reading = false) {
+                   bool open_reader = false, bool reading = false, bool editing = false) {
         Result result;
         result.phase = phase_;
         if (count > kMaxInputEvents || (count != 0 && (!input || !output))) {
@@ -195,7 +195,7 @@ public:
                         else key_down_[logical] = any_scan_for_vk_down(logical);
                         const bool shortcut = !reading && edge && hotkey_valid_ && hotkey_armed_ &&
                             can_recognize && is_hotkey_key(logical) && matches_hotkey();
-                        if (phase_ == Phase::Open && (shortcut || (edge && logical == 0x1b))) {
+                        if (phase_ == Phase::Open && (shortcut || (!editing && edge && logical == 0x1b))) {
                             begin_closing(event.timestamp, output, out);
                         } else if (phase_ == Phase::Closed && shortcut) {
                             if (host_available && !deferred_open_) {

@@ -24,9 +24,10 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(imgui third_party/imgui-1.93.0)
 set(crosshair_common
     src/crosshair_geometry.cpp src/crosshair_settings.cpp src/crosshair_texture.cpp src/mini_json.cpp)
-set(ui_common src/style.cpp src/hotkeys.cpp src/crosshair_appearance_ui.cpp src/third_person_ui.cpp)
+set(ui_common src/style.cpp src/hotkeys.cpp src/crosshair_appearance_ui.cpp src/third_person_ui.cpp src/notes_book.cpp)
 
 add_library(op2_armed_reticle SHARED
+    src/notes_font.cpp src/notes_panel.cpp
     src/loading_screen_runtime.cpp
     src/quickload_runtime.cpp
     src/crosshair_armed_entry.asm src/crosshair_armed_frame.cpp src/crosshair_armed_payload.cpp
@@ -53,6 +54,7 @@ add_dependencies(generate_launcher_payload_hash op2_armed_reticle)
 
 add_executable(op2_launcher WIN32
     src/launcher.rc
+    src/notes_store.cpp
     src/main.cpp src/wiki_host.cpp src/game_paths.cpp src/patcher.cpp src/wide_fov_patch.cpp src/third_person_live_session.cpp
     src/keyboard_layout_patch.cpp src/startup_debugger.cpp src/fov_controller.cpp src/fov_settings.cpp
     src/autowalk.cpp src/autowalk_state.cpp ${ui_common}

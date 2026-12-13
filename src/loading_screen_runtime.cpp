@@ -1,5 +1,6 @@
 #include "loading_screen.h"
 #include "loading_draw.h"
+#include "notes_font.h"
 #include <atomic>
 #include <cfenv>
 #include <new>
@@ -9,6 +10,7 @@ using namespace loading;
 std::atomic<bool> claimed{};
 uintptr_t engine,game,core;
 DWORD owner;
+bool notesFont;
 template<class T> T read(uintptr_t address) { return *reinterpret_cast<const T*>(address); }
 template<class T> T native(Slot slot) {
     return reinterpret_cast<T>((slot>=Background ? engine : game)+sites[slot].target);
@@ -176,10 +178,20 @@ HRESULT strip(Device* d,D3DPRIMITIVETYPE type,UINT start,UINT primitives) {
 }
 void font(void* object) {
     const auto flush=(*reinterpret_cast<void(***)(void*)>(object))[0];
-    if (!local() || !screen || !display()) return flush(object);
+    if (!local() || !display()) return flush(object);
+    // Notes alone observes only this one stock call. In combined mode the
+    // same flush also draws the enhanced labels. Never submit the font twice.
+    const auto submit = [&] {
+        flush(object);
+        if (notesFont && app() && read<void*>(app()+0x160)==object && display() &&
+            read<uintptr_t>(uintptr_t(object))==engine+0xef010 &&
+            uintptr_t(flush)==engine+0xac340)
+            notes::capture_body_font(*display(),static_cast<const BYTE*>(object));
+    };
+    if (!screen) return submit();
     auto& s=*screen;
     Layout l;
-    if (!s.log.size || !layout(l,reinterpret_cast<uintptr_t>(object))) return flush(object);
+    if (!s.log.size || !layout(l,reinterpret_cast<uintptr_t>(object))) return submit();
     const auto color=reinterpret_cast<void(*)(void*,Color)>(engine+0x2e40);
     const auto out=reinterpret_cast<void(*)(void*,float,float,const char*,...)>(engine+0xaadc0);
     reinterpret_cast<void(*)(void*)>(engine+0x2f70)(object);
@@ -188,7 +200,7 @@ void font(void* object) {
         out(object,x,y,"%s",line);
     });
     color(object,ivory);
-    flush(object);
+    submit();
     if (!capture || capture->failed || s.picture.disabled || !s.picture.base.image ||
         s.picture.owner!=display()) return;
     auto& f=*capture;
@@ -205,13 +217,17 @@ void font(void* object) {
 }
 
 bool valid(const Request& r) {
-    if (r.size!=sizeof(r) || r.version!=1 || !r.thread || r.reserved ||
+    if (r.size!=sizeof(r) || r.version!=2 || !r.thread || !r.features || (r.features & ~(Enhanced | NotesFont)) ||
         !r.engine || !r.game || !r.core || r.engine!=uintptr_t(GetModuleHandleW(nullptr)) ||
         r.game!=uintptr_t(GetModuleHandleW(L"xrGame.dll")) || r.core!=uintptr_t(GetModuleHandleW(L"xrCore.dll")) ||
         read<uintptr_t>(r.engine+sites[Title].target)!=r.core+0x34cb0 ||
         read<uintptr_t>(r.game+sites[ObjectCount].target)!=r.core+0xe550) return false;
     for (unsigned i=0;i<Count;++i) {
         auto p=r.slots[i];
+        if (!r.needs(i)) {
+            if (p) return false;
+            continue;
+        }
         MEMORY_BASIC_INFORMATION m{};
         if (!p || p%alignof(void*) || !VirtualQuery(reinterpret_cast<void*>(p),&m,sizeof(m)) ||
             m.Type!=MEM_PRIVATE || m.State!=MEM_COMMIT || m.Protect!=PAGE_READWRITE || read<uintptr_t>(p))
@@ -228,6 +244,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeLoadingScreen(const load
     game=r->game;
     core=r->core;
     owner=r->thread;
+    notesFont=(r->features & NotesFont)!=0;
     void* hooks[] = {
         (void*)title, (void*)save, (void*)section<Variables>, (void*)spawns,
         (void*)count<Step::Spawns>, (void*)vertex, (void*)section<Objects>,
@@ -238,6 +255,6 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeLoadingScreen(const load
     };
     static_assert(std::size(hooks)==Count);
     for (unsigned i=0;i<Count;++i)
-        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(r->slots[i]),hooks[i]);
+        if (r->needs(i)) InterlockedExchangePointer(reinterpret_cast<void* volatile*>(r->slots[i]),hooks[i]);
     return initialized;
 }

@@ -204,6 +204,9 @@ bool Payload::start_third_person(HANDLE child, const thirdperson::InitRequest& r
 }
 
 bool Payload::start_loading(HANDLE child, const loading::Request& request, std::string& error) const {
+    if (request.features == loading::NotesFont)
+        return start_verified(child, &request, sizeof(request), loading::initialized,
+                              &request.slots[loading::Font], 1, error, true);
     return start_verified(child, &request, sizeof(request), loading::initialized,
                           request.slots.data(), request.slots.size(), error, true);
 }

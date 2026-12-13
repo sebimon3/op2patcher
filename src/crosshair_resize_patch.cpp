@@ -377,6 +377,7 @@ bool install(HANDLE child, HANDLE file, HANDLE engineFile, Request& r, std::stri
         {0xae3e4,0xae3ee}, {0xae54b,0xae55a}, {0x6da26,0x6da57}, {0x6d8d0,0x6d934}
     };
     error = "loading or rendering instructions differ from the verified images";
+    if (!r.features || (r.features & ~(Enhanced | NotesFont))) return false;
     for (auto part : parts)
         if (!verify_renderer(child,file,r.game,part.first,part.first-0xc00,part.end-part.first)) return false;
     for (auto part : draw)
@@ -385,6 +386,7 @@ bool install(HANDLE child, HANDLE file, HANDLE engineFile, Request& r, std::stri
     GetSystemInfo(&system);
     const auto page = system.dwPageSize;
     for (size_t i = 0; i < Count; ++i) {
+        if (!r.needs(i)) continue;
         const auto [call,target] = sites[i];
         const auto image = i == Title || i >= Background ? r.engine : r.game;
         const auto publish = [&](const auto& stock, const auto& code) {
@@ -429,7 +431,7 @@ bool install_wiki(HANDLE child, HANDLE file, uint64_t game, HANDLE engineFile,
     };
     for (const auto& span : spans) {
         if (!verify_renderer(child,file,game,span.start,span.start-0xc00,span.size)) {
-            error = "PDA Wiki: native tabs, drawing or cursor code differs from the verified DLL.";
+            error = "PDA tabs: native tabs, drawing or cursor code differs from the verified DLL.";
             return false;
         }
     }
@@ -437,7 +439,7 @@ bool install_wiki(HANDLE child, HANDLE file, uint64_t game, HANDLE engineFile,
         !verify_renderer(child,engineFile,engine,0xaadc0,0xaa1c0,0x49) ||
         !verify_renderer(child,engineFile,engine,0xaae60,0xaa260,0x377) ||
         !verify_renderer(child,engineFile,engine,0xac340,0xab740,0xa8a)) {
-        error = "PDA Wiki: native font rendering differs from the verified EXE.";
+        error = "PDA tabs: native font rendering differs from the verified EXE.";
         return false;
     }
     SYSTEM_INFO system{};
@@ -453,7 +455,7 @@ bool install_wiki(HANDLE child, HANDLE file, uint64_t game, HANDLE engineFile,
                      system.dwPageSize, slot, error) &&
         install_code(child, game, 0xb6aa2a, draw, cursor.data(), cursor.size(),
                      system.dwPageSize, cursorSlot, error)) return true;
-    error = "PDA Wiki: tab or cursor relay installation failed (" + error + ")";
+    error = "PDA tabs: tab or cursor relay installation failed (" + error + ")";
     return false;
 }
 WorldInstall install_decay_world(HANDLE child, HANDLE file, uint64_t renderer,

@@ -1,5 +1,6 @@
 #include "overlay_graphics.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "backends/imgui_impl_dx9.h"
 #include "style.h"
 
@@ -106,6 +107,44 @@ bool Graphics::draw_wiki(IDirect3DDevice9& device, const Frame& frame, uint64_t 
     return true;
 }
 
+bool Graphics::draw_notes(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
+                          const wiki::Cursor& cursor, const Status& status, Requests& requests) {
+    if (!init(device)) return false;
+    ContextScope scope(context_);
+    editing_ = true;
+    notebook.prepare(now);
+    prepare_frame(frame, now);
+    auto& io = ImGui::GetIO();
+    io.MouseDrawCursor = false;
+    io.AddMousePosEvent(cursor.x*frame.width/1024, cursor.y*frame.height/768);
+    ImGui::NewFrame();
+    const bool keep = notebook.draw(status.notebook, requests.notebook);
+    ImGui::Render();
+    ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+    return keep;
+}
+
+void Graphics::notes_key(unsigned scan, bool down, HKL layout, uint64_t now) {
+    if (!editing_) return;
+    ContextScope scope(context_);
+    notebook.key(scan,down,layout,now);
+}
+
+void Graphics::notes_layout() {
+    if (!editing_) return;
+    ContextScope scope(context_);
+    notebook.reset_keys();
+}
+
+void Graphics::notes_mouse(float x, float y, unsigned offset, LONG data) {
+    if (!editing_) return;
+    ContextScope scope(context_);
+    auto& io = ImGui::GetIO();
+    io.AddMousePosEvent(x,y);
+    if (offset==8) io.AddMouseWheelEvent(0,float(data)/WHEEL_DELTA);
+    if (offset==12) io.AddMouseButtonEvent(0,(data & 128)!=0);
+}
+
 void Graphics::draw_decay_hud(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
                               const artifactdecay::Hud& hud) {
     if (!hud) return;
@@ -173,8 +212,13 @@ void Graphics::wheel(float delta) {
 
 void Graphics::close() {
     panel_.close();
-    if (!active_) return;
+    if (!active_ && !editing_) return;
     ContextScope scope(context_);
+    if (editing_) {
+        notebook.reset_keys();
+        ImGui::ClearActiveID();
+        editing_ = false;
+    }
     ImGui::GetIO().ClearEventsQueue();
     ImGui::GetIO().ClearInputKeys();
     ImGui::GetIO().ClearInputMouse();
@@ -201,6 +245,8 @@ void Graphics::shutdown() {
     ImGui::SetCurrentContext(context_);
     ImGui_ImplDX9_Shutdown();
     ImGui::DestroyContext(context_);
+    notebook.face = nullptr;
+    notebook.heading = nullptr;
     if (previous != context_) ImGui::SetCurrentContext(previous);
     context_ = nullptr;
     device_ = nullptr;

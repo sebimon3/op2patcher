@@ -39,6 +39,7 @@ struct Runtime {
     Graphics graphics;
     wiki::Panel reader;
     Graphics::Frame frame;
+    uint32_t pdaTabs = 0;
     artifactdecay::Options decayOptions;
     overlay_input::Gate input;
     overlay_input::QuietDrain quiet;
@@ -159,13 +160,21 @@ void render_pda(void* window, void(*children)(void*), wiki::Pda& pda) {
     pdaDraw = {};
     wikiDrawn = false;
     if (!ready.load(std::memory_order_acquire)) return children(window);
-    bool active = false, eligible = false;
+    bool active = false, eligible = false, editing = false;
     int selection = -1;
     wiki::Cursor previous{};
     {
         CallbackLock lock;
         const auto now = GetTickCount64();
         active = runtime.reader.active;
+        editing = runtime.reader.showingNotes;
+        View view{};
+        uint32_t ticket = 0;
+        // A concurrent settings publication must not hide a running tab.
+        if (runtime.status->view.read(view,ticket))
+            runtime.pdaTabs = view.runningPatches & (PdaNotes | PdaWiki);
+        pda.showNotes = (runtime.pdaTabs & PdaNotes)!=0;
+        pda.showWiki = (runtime.pdaTabs & PdaWiki)!=0;
         eligible = !runtime.disabled && runtime.frameThread == GetCurrentThreadId() &&
             host_alive(now) && same_focused_window() &&
             (active || runtime.input.phase() != Phase::Open);
@@ -185,7 +194,13 @@ void render_pda(void* window, void(*children)(void*), wiki::Pda& pda) {
         // A tab change may replace the active child. Revalidate before drawing.
         if (!pda.inspect(static_cast<BYTE*>(window)) || !pda.locate(false)) return children(window);
     }
-    pda.draw(window,children,active);
+    pda.draw(window,children,active,editing);
+    if (active && editing && pda.showNotes && !runtime.graphics.notebook.heading) {
+        auto* device = wiki::Pda::get<IDirect3DDevice9*>(reinterpret_cast<BYTE*>(wikiEngine),0x14b900);
+        try {
+            if (device) runtime.graphics.notebook.font.capture(*device,pda.font);
+        } catch (...) {} // The editor can also use its fallback font.
+    }
     pdaDraw = pda.strip;
 }
 
@@ -210,6 +225,7 @@ bool same_focused_window() {
 bool input_open() { return runtime.input.phase() == Phase::Open; }
 
 void close_input() {
+    if (runtime.reader.showingNotes) runtime.graphics.notebook.flush(runtime.requests->notebook);
     runtime.reader.close();
     runtime.requests->wikiFrame.store(0, std::memory_order_release);
     runtime.input.request_close();
@@ -260,10 +276,14 @@ void draw_before_cursor(BYTE* widget) noexcept {
                 if (device && runtime.graphics.inspect(*device,frame) && frame.window == runtime.frame.window &&
                     frame.width == runtime.frame.width && frame.height == runtime.frame.height) {
                     runtime.reader.cursor = pdaDraw;
-                    wiki::Offer offer{};
-                    uint32_t ticket = 0;
-                    runtime.status->wikiOffer.read(offer,ticket);
-                    wikiDrawn = runtime.graphics.draw_wiki(*device,frame,now,runtime.reader,offer);
+                    if (runtime.reader.showingNotes) {
+                        wikiDrawn = runtime.graphics.draw_notes(*device,frame,now,pdaDraw,*runtime.status,*runtime.requests);
+                    } else {
+                        wiki::Offer offer{};
+                        uint32_t ticket = 0;
+                        runtime.status->wikiOffer.read(offer,ticket);
+                        wikiDrawn = runtime.graphics.draw_wiki(*device,frame,now,runtime.reader,offer);
+                    }
                 }
             } catch (...) {
                 runtime.disabled = true;
@@ -315,7 +335,7 @@ HRESULT WINAPI end_scene(IDirect3DDevice9* device) noexcept {
                     else {
                         runtime.reader.cursor = pda;
                         runtime.requests->interactiveFrame.store(now, std::memory_order_release);
-                        runtime.requests->wikiFrame.store(now, std::memory_order_release);
+                        runtime.requests->wikiFrame.store(runtime.reader.showingNotes ? 0 : now, std::memory_order_release);
                     }
                 } else if (input_open()) {
                     runtime.requests->interactiveFrame.store(now, std::memory_order_release);
@@ -401,9 +421,11 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
         if (!runtime.keyboardLayoutReady || layout != runtime.keyboardLayout) {
             runtime.keyboardLayout = layout;
             runtime.keyboardLayoutReady = true;
-            runtime.input.set_scan_to_vk(make_scan_to_vk(layout));
+            const bool editing = runtime.reader.showingNotes;
+            runtime.input.set_scan_to_vk(make_scan_to_vk(layout), editing);
             runtime.quiet.reset();
-            close_input();
+            if (editing) runtime.graphics.notes_layout();
+            else close_input();
         }
     }
     if (validContext) {
@@ -450,7 +472,7 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
         });
     const auto filtered = runtime.input.process(source, original.data(), *count, available, releaseReady,
                                                 routed.data(), routed.size(), now, mouseRecovering,
-                                                openReader, runtime.reader.active);
+                                                openReader, runtime.reader.active, runtime.reader.showingNotes);
     if (filtered.overflow) {
         // Bounded input plus the statically sized output makes this impossible.
         runtime.disabled = true;
@@ -467,14 +489,44 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
     const auto inputCount = *count;
     *count = static_cast<DWORD>(runtime.pending[index].drain(events, capacity));
     if (openReader && input_open()) {
-        runtime.reader.open(float(runtime.frame.width), float(runtime.frame.height));
+        runtime.reader.open(float(runtime.frame.width), float(runtime.frame.height), cursor.over_notes());
     } else if (runtime.reader.active && input_open()) {
         for (size_t i = 0; i < inputCount; ++i) {
             const auto& e = original[i];
-            const bool keep = source == Device::Mouse
-                ? runtime.reader.mouse(e.offset, static_cast<LONG>(e.data))
-                : runtime.reader.key(e.offset, (e.data & overlay_input::kPressed) != 0, runtime.keyboardLayout);
-            if (!keep) { close_input(); break; }
+            auto& reader = runtime.reader;
+            if (reader.selection>=0) break;
+            const bool down = (e.data & overlay_input::kPressed)!=0;
+            if (source==Device::Mouse && e.offset==DIMOFS_BUTTON0) {
+                if (down && reader.pressing) continue;
+                reader.pressing = down;
+                if (down && cursor.over_tab()) {
+                    if (reader.showingNotes!=cursor.over_notes()) {
+                        const auto saved = cursor;
+                        if (reader.showingNotes) runtime.graphics.notebook.flush(runtime.requests->notebook);
+                        runtime.graphics.close();
+                        reader.close();
+                        runtime.requests->wikiFrame.store(0);
+                        reader.cursor = saved;
+                        reader.open(float(runtime.frame.width),float(runtime.frame.height),saved.over_notes());
+                        reader.pressing = true;
+                    }
+                    continue;
+                }
+                if (down && cursor.native_tab()>=0) {
+                    reader.selection = cursor.native_tab();
+                    break;
+                }
+            }
+            if (reader.showingNotes) {
+                if (source==Device::Mouse)
+                    runtime.graphics.notes_mouse(cursor.x*runtime.frame.width/1024,cursor.y*runtime.frame.height/768,
+                                                 e.offset,static_cast<LONG>(e.data));
+                else runtime.graphics.notes_key(e.offset,down,runtime.keyboardLayout,now);
+            } else if (!(source==Device::Mouse ? reader.mouse(e.offset,static_cast<LONG>(e.data))
+                                               : reader.key(e.offset,down,runtime.keyboardLayout))) {
+                close_input();
+                break;
+            }
         }
     } else if (source == Device::Mouse && before == Phase::Open && input_open()) {
         for (size_t i = 0; i < inputCount; ++i) feed_mouse(original[i]);

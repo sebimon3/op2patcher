@@ -5,6 +5,7 @@
 #include "crosshair_live.h"
 #include "settings_channel.h"
 #include "wiki_channel.h"
+#include "notes_channel.h"
 #include "third_person_settings.h"
 #include "source_movement_math.h"
 
@@ -49,6 +50,7 @@ enum Patch : uint32_t {
     ArtifactDecay = 256u,
     LoadingScreen = 512u,
     PdaWiki = 1024u,
+    PdaNotes = 2048u,
 };
 
 struct FovOptions {
@@ -100,6 +102,7 @@ struct Status {
     Channel<View> view;
     std::atomic<uint64_t> ack{0};
     Channel<wiki::Offer> wikiOffer;
+    notes::Status notebook;
 };
 
 struct Requests {
@@ -109,6 +112,7 @@ struct Requests {
     // Once the panel publishes a final edit, it waits for its acknowledgment.
     Channel<Edit> edit;
     std::atomic<uint64_t> wikiFrame{0};
+    notes::Changes notebook;
 };
 
 static_assert(sizeof(std::atomic<uint64_t>) == 8 && std::atomic<uint64_t>::is_always_lock_free);

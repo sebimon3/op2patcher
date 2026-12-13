@@ -440,15 +440,20 @@ namespace patcher {
         const bool thirdPersonCandidate = selected_type("third_person");
         const bool headBobCandidate = selected_type("zero_head_bob");
         const bool loadingCandidate = selected_type(loading::patchId);
-        const bool wikiCandidate = selected_type("pda_wiki");
-        if ((wikiCandidate && !overlayOptions) || (overlayOptions &&
+        const bool notesCandidate = selected_type("pda_notes");
+        const bool pdaCandidate = selected_type("pda_wiki") || notesCandidate;
+        const bool loadingHooks = loadingCandidate || notesCandidate;
+        const char* loadingLabel = loadingCandidate ? "Enhanced loading screen" : "PDA Notes font";
+        if ((pdaCandidate && !overlayOptions) || (overlayOptions &&
             (!overlayOptions->session || !childProcess || !childPid ||
              (!overlay::valid_hotkey(overlayOptions->hotkey) &&
-              !(wikiCandidate && overlayOptions->hotkey == overlay::Hotkey{}))))) {
+              !(pdaCandidate && overlayOptions->hotkey == overlay::Hotkey{}))))) {
             fatalError = "Invalid overlay launch settings.";
             return false;
         }
         loading::Request loadingRequest;
+        loadingRequest.features = (loadingCandidate ? loading::Enhanced : 0u) |
+                                  (notesCandidate ? loading::NotesFont : 0u);
         crosshairfallback::Payload loadingPayload;
         bool quickCandidate = selected_type(quickload::patchId);
         quickload::InitRequest quickRequest;
@@ -503,13 +508,13 @@ namespace patcher {
         uint64_t liveAddress = 0, unarmedTextureSlot = 0;
         crosshair::LiveSession liveSession;
         const int requiredLoadPatchCount = keyboardCandidate + reticleCandidate + thirdPersonCandidate +
-            headBobCandidate + sourceMovementCandidate + loadingCandidate + wikiCandidate;
+            headBobCandidate + sourceMovementCandidate + loadingCandidate + pdaCandidate;
         const int loadPatchCount = requiredLoadPatchCount + decayCandidate + quickCandidate;
         const std::string loadPatch = loadPatchCount > 1 ? "Game patches" :
             keyboardCandidate ? "Keyboard layout patch" : thirdPersonCandidate ? "Better third person" :
             headBobCandidate ? "Fix zero head bob" : sourceMovementCandidate ? "Source movement" :
             decayCandidate ? "Artifact decay" : quickCandidate ? "Quickload" :
-            loadingCandidate ? "Enhanced loading screen" : wikiCandidate ? "PDA Wiki" : "Crosshair";
+            loadingCandidate ? "Enhanced loading screen" : pdaCandidate ? "PDA tabs" : "Crosshair";
         crosshairfallback::Payload reticlePayload;
         crosshairfallback::Payload overlayPayload;
         crosshairfallback::Payload thirdPersonPayload;
@@ -572,20 +577,20 @@ namespace patcher {
             }
         }
         std::vector<wchar_t> quickEnvironment;
-        if ((quickCandidate || loadingCandidate || wikiCandidate) && !quickload::child_environment(quickEnvironment)) {
-            if (loadingCandidate || wikiCandidate) {
+        if ((quickCandidate || loadingCandidate || pdaCandidate) && !quickload::child_environment(quickEnvironment)) {
+            if (loadingCandidate || pdaCandidate) {
                 fatalError = loadPatch + ": cannot prepare the game launch environment.";
                 return false;
             }
             disableQuickload("Cannot prepare the game launch environment.");
         }
-        const bool preparedEnvironment = quickCandidate || loadingCandidate || wikiCandidate;
+        const bool preparedEnvironment = quickCandidate || loadingCandidate || pdaCandidate;
         const bool installAtLoad = requiredLoadPatchCount || decayCandidate || quickCandidate;
         if (fovCandidate && !installAtLoad && !verify_file(exePath, widefov::kEngineHash, engineFile, verificationError))
             disableFov(verificationError);
         if (loadRenderer && !reticlePayload.verify(fatalError)) return false;
-        if (loadingCandidate && !loadingPayload.verify(fatalError, loading::initExport)) {
-            fatalError = "Enhanced loading screen: " + fatalError;
+        if (loadingHooks && !loadingPayload.verify(fatalError, loading::initExport)) {
+            fatalError = std::string(loadingLabel) + ": " + fatalError;
             return false;
         }
         if (thirdPersonCandidate && !thirdPersonPayload.verify(fatalError, thirdperson::initExport)) {
@@ -689,7 +694,7 @@ namespace patcher {
             } else if (type == "memory") {
                 deferred.push_back(&def);
             } else if (type == "keyboard_layout" || type == "third_person" || type == "zero_head_bob" ||
-                       type == quickload::patchId || type == loading::patchId || type == "pda_wiki" ||
+                       type == quickload::patchId || type == loading::patchId || type == "pda_wiki" || type == "pda_notes" ||
                        type == "source_air_strafing" || type == "source_bunny_hopping" ||
                        type == "source_hold_to_hop" || type == artifactdecay::patchId) {
                 // Verified startup patches are installed outside this loop.
@@ -772,13 +777,13 @@ namespace patcher {
                 }
                 // Quickload verifies the stock registration loop before these
                 // separate observers are installed on its iterator increments.
-                if (loadingCandidate) {
+                if (loadingHooks) {
                     loadingRequest.game = xrBase;
                     loadingRequest.engine = gameBase;
                     loadingRequest.thread = pi.dwThreadId;
                     if (!loading::install(pi.hProcess, startupGameFile.value, engineFile.value,
                                           loadingRequest, error)) {
-                        error = "Enhanced loading screen: " + error;
+                        error = std::string(loadingLabel) + ": " + error;
                         return false;
                     }
                 }
@@ -805,7 +810,7 @@ namespace patcher {
                     if (!sourcemovement::install(pi.hProcess, startupGameFile.value, xrBase,
                             sourceMovementRequest.features, sourceMovementRequest.slots, error)) return false;
                 }
-                if (wikiCandidate) {
+                if (pdaCandidate) {
                     if (!overlay::install_wiki(pi.hProcess, startupGameFile.value, xrBase,
                                                engineFile.value, gameBase, overlayRequest.wikiSlot,
                                                overlayRequest.wikiCursorSlot, error)) return false;
@@ -853,7 +858,7 @@ namespace patcher {
                                  quickLua, verificationError))
                     disableQuickload("unverified script runtime");
             }
-            if (quickCandidate || loadingCandidate) {
+            if (quickCandidate || loadingHooks) {
                 constexpr char coreHash[] = "F2F92E1771960B2BAD083A0DF338CF2D5E6C45A68C25045A3BFF2879F6D071CC";
                 std::wstring path;
                 size_t size = 0;
@@ -864,7 +869,7 @@ namespace patcher {
                 SIZE_T copied = 0;
                 const bool coreVerified = module_base_toolhelp(pi.dwProcessId, "xrCore.dll", quickRequest.core, size, path)
                     && verify_file(path, coreHash, quickCore, verificationError);
-                if (loadingCandidate && coreVerified) loadingRequest.core = quickRequest.core;
+                if (loadingHooks && coreVerified) loadingRequest.core = quickRequest.core;
                 if (quickCandidate && (!coreVerified || !SetFilePointerEx(quickCore.value, offset, nullptr, FILE_BEGIN) ||
                     !ReadFile(quickCore.value, disk, sizeof(disk), &read, nullptr) || read != sizeof(disk) ||
                     !ReadProcessMemory(pi.hProcess, reinterpret_cast<void*>(quickRequest.core + 0x23400),
@@ -873,9 +878,9 @@ namespace patcher {
                     disableQuickload("could not verify the loaded xrCore normal decoder");
             }
             const char* failedPayload = nullptr;
-            if (loadingCandidate && !loadingRequest.core) {
+            if (loadingHooks && !loadingRequest.core) {
                 fatalError = "cannot verify xrCore.dll";
-                failedPayload = "Enhanced loading screen";
+                failedPayload = loadingLabel;
             } else if (thirdPersonCandidate && !thirdPersonPayload.start_third_person(pi.hProcess, thirdPersonRequest, fatalError))
                 failedPayload = "Better third person";
             else if (headBobCandidate && !headBobPayload.start_head_bob(pi.hProcess, headBobRequest, fatalError))
@@ -885,8 +890,8 @@ namespace patcher {
                 failedPayload = "Source movement";
             else if (quickCandidate && !quickPayload.start_quickload(pi.hProcess, quickRequest, fatalError))
                 failedPayload = "Quickload";
-            else if (loadingCandidate && !loadingPayload.start_loading(pi.hProcess, loadingRequest, fatalError))
-                failedPayload = "Enhanced loading screen";
+            else if (loadingHooks && !loadingPayload.start_loading(pi.hProcess, loadingRequest, fatalError))
+                failedPayload = loadingLabel;
             if (failedPayload) {
                 fatalError = std::string(failedPayload) + ": " + fatalError;
                 log_line(log, fatalError, true);

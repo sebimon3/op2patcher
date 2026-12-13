@@ -6,7 +6,7 @@
 namespace overlay {
 
 inline constexpr char initExport[] = "InitializeOverlayPrototype";
-inline constexpr uint32_t version = 12;
+inline constexpr uint32_t version = 13;
 inline constexpr uint32_t initialized = 0x4f50324f; // OP2O
 
 enum Slot { EndScene, Reset, ResetRetry, Keyboard, KeyboardRetry, Mouse, MouseRetry, SlotCount };

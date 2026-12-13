@@ -22,11 +22,13 @@ inline constexpr Site sites[Count] = {
     {0x661af7,0x1d7f0}, {0x6bbf7,0x290}, {0x6c142,0x290}, {0x6c986,0x288},
     {0x6cc47,0}, {0x6da52,0x6e1f0}, {0x6d8e7,0x1cff0}
 };
+enum Feature : DWORD { Enhanced = 1, NotesFont = 2 };
 struct Request {
-    uint32_t size = sizeof(Request), version = 1;
+    uint32_t size = sizeof(Request), version = 2;
     uint64_t engine = 0, game = 0, core = 0;
-    DWORD thread = 0, reserved = 0;
+    DWORD thread = 0, features = Enhanced;
     std::array<uint64_t, Count> slots{};
+    bool needs(size_t slot) const { return (features & Enhanced) || (slot == Font && (features & NotesFont)); }
 };
 bool install(HANDLE child, HANDLE gameFile, HANDLE engineFile, Request& request, std::string& error);
 } // namespace loading

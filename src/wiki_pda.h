@@ -32,7 +32,8 @@ struct Pda {
     BYTE* font = nullptr;
     BYTE* pointer = nullptr;
     Cursor strip{};
-    float sx = 0, sy = 0, separator = 0;
+    float sx = 0, sy = 0, gap = 0;
+    bool showWiki = false, showNotes = false;
 
     template<class T> static T get(const BYTE* obj, size_t offset) {
         T value;
@@ -83,10 +84,15 @@ struct Pda {
         sy = get<float>(scale,4);
         if (!(sx > 0 && sy > 0)) return false;
         const auto& end = strip.tabs[Cursor::count-1];
-        separator = end.right + 3;
-        const float left = separator + measure(font,"//") / sx;
-        strip.wiki = {left,end.top,left+12+measure(font,"Wiki")/sx+3,end.bottom};
-        return left > separator && strip.wiki.right > left+15 && strip.wiki.right < 834;
+        gap = measure(font,"//") / sx;
+        auto append = [&](Tab& tab, const char* label) {
+            const float left = right + 3 + gap;
+            right = left + 15 + measure(font,label)/sx;
+            tab = {left,end.top,right,end.bottom};
+            return right > left+15 && right < 834;
+        };
+        return (showWiki || showNotes) && gap > 0 && (!showWiki || append(strip.wiki,"Wiki")) &&
+               (!showNotes || append(strip.notes,"Notes"));
     }
 
     bool locate(bool active) {
@@ -111,7 +117,7 @@ struct Pda {
         if (index != strip.current) activate(control,index);
     }
 
-    void draw(void* window, void(*children)(void*), bool active) const {
+    void draw(void* window, void(*children)(void*), bool active, bool editing) const {
         constexpr int last = Cursor::count-1;
         const auto caption = [&](int i, bool hovered) {
             return get<uint32_t>(buttons[i],hovered && buttons[i][0x12b] ? 0x124 : 0x118);
@@ -129,10 +135,11 @@ struct Pda {
         if (active) for (int i=0; i<Cursor::count; ++i)
             if (buttons[i][0x82]) put(text[i],0x88,colors[i]);
 
-        const auto& r = strip.wiki;
-        const float sign[2]{r.left,r.top + std::floor((r.bottom-r.top-11)*.5f)};
         const auto position = get<uint64_t>(indicator,9);
-        drawSign(indicator,sign);
+        for (const auto& r : {strip.wiki,strip.notes}) if (r.right > r.left) {
+            const float sign[2]{r.left,r.top + std::floor((r.bottom-r.top-11)*.5f)};
+            drawSign(indicator,sign);
+        }
         put(indicator,9,position);
 
         // CGameFont::MasterOut snapshots alignment followed by ARGB. Submit
@@ -140,12 +147,16 @@ struct Pda {
         constexpr size_t alignment = 0x18, color = 0x1c;
         const auto style = get<uint64_t>(font,alignment);
         const auto offset = indent(text[last]);
-        const float y = (r.top+get<float>(buttons[last],0x1ac)+offset)*sy;
         put(font,alignment,0u);
-        put(font,color,0xff5a5a5au);
-        out(font,separator*sx,r.top*sy,"%s","//");
-        put(font,color,active ? pushed : caption(last,strip.over_tab()));
-        out(font,(r.left+12+get<float>(buttons[last],0x1a8))*sx,y,"%s","Wiki");
+        auto label = [&](const Tab& r, const char* name, bool selected) {
+            const float y = (r.top+get<float>(buttons[last],0x1ac)+offset)*sy;
+            put(font,color,0xff5a5a5au);
+            out(font,(r.left-gap)*sx,r.top*sy,"%s","//");
+            put(font,color,selected ? pushed : caption(last,r.contains(strip.x,strip.y)));
+            out(font,(r.left+12+get<float>(buttons[last],0x1a8))*sx,y,"%s",name);
+        };
+        if (showWiki) label(strip.wiki,"Wiki",active && !editing);
+        if (showNotes) label(strip.notes,"Notes",active && editing);
         flush(font);
         put(font,alignment,style);
     }
