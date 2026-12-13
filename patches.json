@@ -89,6 +89,12 @@
     "type": "source_hold_to_hop"
   },
   {
+    "id": "loading_screen",
+    "name": "Enhanced loading screen",
+    "description": "Keep one picture per load and show engine activity, live object counts and a segmented bar. Works with or without accelerated quickload. Applies next launch.",
+    "type": "loading_screen"
+  },
+  {
     "id": "quickload",
     "name": "Accelerated quickload (experimental)",
     "description": "Speeds up repeated loads on the current level. Applies next launch.",

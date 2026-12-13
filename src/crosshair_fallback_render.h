@@ -23,6 +23,9 @@ struct DrawResult {
     bool restored;
 };
 
+// Fixed-function XYZRHW setup. Caller owns the surrounding state block.
+bool set_draw_state(IDirect3DDevice9& device, IDirect3DTexture9* texture);
+
 std::vector<Vertex> build_vertices(const crosshair::Appearance& appearance, const Frame& frame,
                                    float pixelScale = 1.0f, float additionalGap = 0.0f);
 

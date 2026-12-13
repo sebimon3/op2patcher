@@ -192,20 +192,15 @@ void Panel::draw_patch_states(bool busy, bool movement) {
     ImGui::EndTable();
 }
 
-void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {
-    using artifactdecay::Cause;
-    using artifactdecay::Region;
-    using artifactdecay::State;
-
-    ImGui::SeparatorText("Artifact decay");
-    const bool available = haveView_ && (latest_.availablePatches & ArtifactDecay);
-    const bool running = haveView_ && (latest_.runningPatches & ArtifactDecay);
-    bool enabled = (savedPatchesDraft_ & ArtifactDecay) != 0;
+void Panel::draw_startup_checkbox(bool busy, Patch patch, const char* label) {
+    const bool available = haveView_ && (latest_.availablePatches & patch);
+    const bool running = haveView_ && (latest_.runningPatches & patch);
+    bool enabled = (savedPatchesDraft_ & patch) != 0;
     ImGui::BeginDisabled(busy || !available);
-    if (ImGui::Checkbox("Enable artifact decay readout##artifact_decay_master", &enabled)) {
-        savedPatchesDraft_ = enabled ? savedPatchesDraft_ | ArtifactDecay : savedPatchesDraft_ & ~ArtifactDecay;
+    if (ImGui::Checkbox(label, &enabled) &&
+        send({Action::SetPatch, (patch << 1) | (enabled ? 1u : 0u)})) {
+        savedPatchesDraft_ = enabled ? savedPatchesDraft_ | patch : savedPatchesDraft_ & ~patch;
         patchesDirty_ = true;
-        send({Action::SetPatch, (ArtifactDecay << 1) | (enabled ? 1u : 0u)});
     }
     ImGui::EndDisabled();
     if (!available) {
@@ -214,6 +209,19 @@ void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {
         ImGui::TextColored(enabled != running ? warning : muted, "This game: %s    Next launch: %s",
                            running ? "On" : "Off", enabled ? "On" : "Off");
     }
+}
+
+void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {
+    using artifactdecay::Cause;
+    using artifactdecay::Region;
+    using artifactdecay::State;
+
+    ImGui::SeparatorText("Loading");
+    draw_startup_checkbox(busy, LoadingScreen, "Enhanced loading screen");
+
+    ImGui::SeparatorText("Artifact decay");
+    draw_startup_checkbox(busy, ArtifactDecay, "Enable artifact decay readout##artifact_decay_master");
+    const bool running = haveView_ && (latest_.runningPatches & ArtifactDecay);
 
     ImGui::SeparatorText("HUD");
     const bool optionsChanged = artifactdecay::ui::draw_options(decayDraft_, busy);

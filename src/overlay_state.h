@@ -46,6 +46,7 @@ enum Patch : uint32_t {
     SourceBunnyHopping = 64u,
     SourceHoldToHop = 128u,
     ArtifactDecay = 256u,
+    LoadingScreen = 512u,
 };
 
 struct FovOptions {

@@ -12,6 +12,8 @@ D3DCOLOR pack(const crosshair::Color& color) {
     return D3DCOLOR_ARGB(byte(color.a), byte(color.r), byte(color.g), byte(color.b));
 }
 
+} // namespace
+
 bool set_draw_state(IDirect3DDevice9& device, IDirect3DTexture9* texture) {
     const DWORD format = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | (texture ? D3DFVF_TEX1 : 0);
     if (FAILED(device.SetVertexShader(nullptr)) || FAILED(device.SetPixelShader(nullptr)) ||
@@ -63,6 +65,7 @@ bool set_draw_state(IDirect3DDevice9& device, IDirect3DTexture9* texture) {
     return true;
 }
 
+namespace {
 template<typename Submit>
 DrawResult draw_scoped(IDirect3DDevice9& device, IDirect3DTexture9* texture, const Submit& submit) {
     IDirect3DStateBlock9* state = nullptr;

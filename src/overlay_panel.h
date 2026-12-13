@@ -18,6 +18,7 @@ private:
     void preview(const Edit& edit);
     void edit_fov_slider(bool changed, float degrees);
     void draw_patches(bool busy);
+    void draw_startup_checkbox(bool busy, Patch patch, const char* label);
     void draw_others(bool busy, const artifactdecay::Sample& decay);
     void draw_patch_states(bool busy, bool movement);
     void draw_fov(bool busy);

@@ -27,6 +27,7 @@ set(crosshair_common
 set(ui_common src/style.cpp src/hotkeys.cpp src/crosshair_appearance_ui.cpp src/third_person_ui.cpp)
 
 add_library(op2_armed_reticle SHARED
+    src/loading_screen_runtime.cpp
     src/quickload_runtime.cpp
     src/crosshair_armed_entry.asm src/crosshair_armed_frame.cpp src/crosshair_armed_payload.cpp
     src/crosshair_fallback_render.cpp ${crosshair_common}

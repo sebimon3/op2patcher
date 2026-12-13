@@ -31,6 +31,7 @@
 #include "crosshair_geometry.h"
 #include "crosshair_appearance_ui.h"
 #include "head_bob.h"
+#include "loading_screen.h"
 #include "source_movement.h"
 #include "source_movement_math.h"
 #include "overlay_session.h"
@@ -194,6 +195,7 @@ static uint32_t overlay_patch(const std::string& id) {
     if (id == "windows_keyboard_layout") return overlay::WindowsLayout;
     if (id == headbob::patchId) return overlay::ZeroHeadBob;
     if (id == artifactdecay::patchId) return overlay::ArtifactDecay;
+    if (id == loading::patchId) return overlay::LoadingScreen;
     if (id == sourcemovement::patchId) return overlay::SourceAirStrafing;
     if (id == sourcemovement::hopPatchId) return overlay::SourceBunnyHopping;
     if (id == sourcemovement::holdPatchId) return overlay::SourceHoldToHop;
@@ -992,6 +994,33 @@ static void render_movement_tab() {
     text_disabled_wrapped("Air strafing only. Next launch; direction cap unchanged.");
 }
 
+static void draw_startup_checkbox(overlay::Patch patch, const char* label) {
+    const size_t index = overlay_patch_index(patch);
+    const bool available = index < g_app.enabled.size();
+    const bool running = (g_overlayRunningPatches & patch) != 0;
+    bool enabled = available && g_app.enabled[index];
+    ImGui::BeginDisabled(!available);
+    if (ImGui::Checkbox(label, &enabled)) {
+        const auto name = g_app.definitions[index].str("name");
+        if (commit_patch_selection(index, enabled) == overlay::Result::Ok)
+            set_status(name + " saved for next launch.");
+        else {
+            enabled = g_app.enabled[index];
+            set_status(name + " setting could not be saved.", true);
+        }
+    }
+    ImGui::EndDisabled();
+    if (!available) {
+        text_colored_wrapped(TEXT_WARNING, "Unavailable in patches.json.");
+        return;
+    }
+    ImGui::SameLine();
+    ImGui::TextColored(running ? TEXT_SUCCESS : TEXT_MUTED, "This game: %s", running ? "On" : "Off");
+    ImGui::SameLine();
+    ImGui::TextColored(enabled != running ? TEXT_WARNING : TEXT_MUTED, "Next launch: %s",
+                       enabled ? "On" : "Off");
+}
+
 static void render_others_tab() {
     ImGui::Spacing();
     ImGui::SeparatorText("In-game overlay");
@@ -1027,27 +1056,13 @@ static void render_others_tab() {
     if (!g_overlayWarning.empty()) text_colored_wrapped(TEXT_WARNING, g_overlayWarning.c_str());
 
     ImGui::Spacing();
+    ImGui::SeparatorText("Loading");
+    draw_startup_checkbox(overlay::LoadingScreen, "Enhanced loading screen");
+    text_disabled_wrapped("Keep one picture per load and show each stage, live object counts and a segmented progress bar.");
+
+    ImGui::Spacing();
     ImGui::SeparatorText("Artifact decay");
-    const size_t decayIndex = overlay_patch_index(overlay::ArtifactDecay);
-    const bool available = decayIndex < g_app.enabled.size();
-    const bool running = (g_overlayRunningPatches & overlay::ArtifactDecay) != 0;
-    bool enabled = available && g_app.enabled[decayIndex];
-    ImGui::BeginDisabled(!available);
-    if (ImGui::Checkbox("Enable artifact decay readout##artifact_decay_master", &enabled)) {
-        const auto result = commit_patch_selection(decayIndex, enabled);
-        if (result == overlay::Result::Ok) set_status("Artifact decay saved for next launch.");
-        else set_status("Could not save artifact decay setting.", true);
-    }
-    ImGui::EndDisabled();
-    if (!available) {
-        text_colored_wrapped(TEXT_WARNING, "Artifact decay is unavailable in patches.json.");
-    } else {
-        ImGui::SameLine();
-        ImGui::TextColored(running ? TEXT_SUCCESS : TEXT_MUTED, "This game: %s", running ? "On" : "Off");
-        ImGui::SameLine();
-        ImGui::TextColored(enabled != running ? TEXT_WARNING : TEXT_MUTED, "Next launch: %s",
-                           enabled ? "On" : "Off");
-    }
+    draw_startup_checkbox(overlay::ArtifactDecay, "Enable artifact decay readout##artifact_decay_master");
     text_disabled_wrapped("Assign the overlay hotkey above before launching. HUD settings apply immediately when the readout is active.");
 
     ImGui::SeparatorText("Artifact decay HUD");
@@ -1492,9 +1507,8 @@ static void render_patch_row(size_t index, const std::string& name, const std::s
 }
 
 static bool is_listed_patch(size_t index, size_t viewPatch) {
-    return index != viewPatch &&
-        !(overlay_patch(g_app.definitions[index].str("id")) & overlay::ArtifactDecay) &&
-        !(overlay_patch(g_app.definitions[index].str("id")) & sourceMovementPatches);
+    constexpr uint32_t otherTabs = overlay::ArtifactDecay | overlay::LoadingScreen | sourceMovementPatches;
+    return index != viewPatch && !(overlay_patch(g_app.definitions[index].str("id")) & otherTabs);
 }
 
 static void render_patches_tab() {
@@ -1701,7 +1715,7 @@ static overlay::Result set_overlay_patch(uint32_t argument) {
     const auto bit = argument >> 1;
     if (bit != overlay::FocusPause && bit != overlay::CursorClip && bit != overlay::WindowsLayout &&
         bit != overlay::ZeroHeadBob && bit != overlay::SourceAirStrafing && bit != overlay::SourceBunnyHopping &&
-        bit != overlay::SourceHoldToHop && bit != overlay::ArtifactDecay)
+        bit != overlay::SourceHoldToHop && bit != overlay::ArtifactDecay && bit != overlay::LoadingScreen)
         return Result::Invalid;
     return commit_patch_selection(overlay_patch_index(bit), (argument & 1u) != 0);
 }

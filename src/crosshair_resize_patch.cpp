@@ -9,6 +9,7 @@
 #include "crosshair_settings.h"
 #include "head_bob.h"
 #include "quickload.h"
+#include "loading_screen.h"
 #include "near_code_allocation.h"
 #include "overlay_install.h"
 #include "source_movement.h"
@@ -361,6 +362,58 @@ Install install(HANDLE child, HANDLE file, HANDLE engineFile, HANDLE rendererFil
     return Install::Installed;
 }
 } // namespace quickload
+
+namespace loading {
+bool install(HANDLE child, HANDLE file, HANDLE engineFile, Request& r, std::string& error) {
+    // Quickload installs first and owns the virtual on_register call and census calls.
+    struct Range { uint32_t first, end; };
+    constexpr Range parts[] = {
+        {0x6611c8,0x6611f1}, {0x6615a0,0x661b63}, {0x661b69,0x661bbd},
+        {0x11b8e0,0x11ba5b}, {0x659f50,0x65a0e4}
+    };
+    constexpr Range draw[] = {
+        {0x6b5a0,0x6cc54}, {0x6d6e0,0x6d733}, {0x2e30,0x2f80},
+        {0x6d7d2,0x6d82d}, {0xaadc0,0xaae09}, {0xac2b0,0xacdca},
+        {0xae3e4,0xae3ee}, {0xae54b,0xae55a}, {0x6da26,0x6da57}, {0x6d8d0,0x6d934}
+    };
+    error = "loading or rendering instructions differ from the verified images";
+    for (auto part : parts)
+        if (!verify_renderer(child,file,r.game,part.first,part.first-0xc00,part.end-part.first)) return false;
+    for (auto part : draw)
+        if (!verify_renderer(child,engineFile,r.engine,part.first,part.first-0xc00,part.end-part.first)) return false;
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto page = system.dwPageSize;
+    for (size_t i = 0; i < Count; ++i) {
+        const auto [call,target] = sites[i];
+        const auto image = i == Title || i >= Background ? r.engine : r.game;
+        const auto publish = [&](const auto& stock, const auto& code) {
+            return install_code(child,image,call,stock,code.data(),code.size(),page,r.slots[i],error);
+        };
+        if (i == Font) {
+            constexpr std::array<uint8_t,5> stock{0x48,0x8b,0x00,0xff,0x10};
+            auto code = direct_relay(page,0);
+            std::copy(stock.begin(),stock.end(),code.begin()+12);
+            code[16] = 0x20; // mov rax,[rax]; jmp [rax]
+            if (!publish(stock,code)) return false;
+        } else if (i >= Background && i <= Strip) {
+            std::array<uint8_t,6> stock{0xff,0x90};
+            std::memcpy(stock.data()+2,&target,4);
+            auto code = direct_relay(page,0);
+            std::copy(stock.begin(),stock.end(),code.begin()+12);
+            code[13] = 0xa0; // jmp [rax+method]
+            if (!publish(stock,code)) return false;
+        } else if (i == Title || i == SpawnCount || i == ObjectCount) {
+            std::array<uint8_t,6> stock{0xff,0x15};
+            const uint32_t displacement = target-call-6;
+            std::memcpy(stock.data()+2,&displacement,4);
+            if (!publish(stock,imported_relay(page,image+target))) return false;
+        } else if (!publish(stock_call(call,target),direct_relay(page,image+target))) return false;
+    }
+    error.clear();
+    return true;
+}
+} // namespace loading
 
 namespace overlay {
 WorldInstall install_decay_world(HANDLE child, HANDLE file, uint64_t renderer,

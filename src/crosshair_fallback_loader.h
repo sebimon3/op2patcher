@@ -5,6 +5,7 @@
 #include "crosshair_texture.h"
 #include "head_bob.h"
 #include "quickload.h"
+#include "loading_screen.h"
 #include "overlay_protocol.h"
 #include "source_movement.h"
 #include "third_person_protocol.h"
@@ -25,6 +26,7 @@ public:
     bool start_third_person(HANDLE child, const thirdperson::InitRequest& request, std::string& error) const;
     bool start_head_bob(HANDLE child, const headbob::InitRequest& request, std::string& error) const;
     bool start_quickload(HANDLE child, const quickload::InitRequest& request, std::string& error) const;
+    bool start_loading(HANDLE child, const loading::Request& request, std::string& error) const;
     bool start_source_movement(HANDLE child, const sourcemovement::InitRequest& request, std::string& error) const;
 
 private:
