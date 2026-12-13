@@ -142,6 +142,7 @@ void Controller::detach() {
 
 void Controller::fail(const std::string& message) {
     ready_ = false;
+    hasValue_ = false;
     disabled_ = true;
     foreground_ = false;
     matcher_.reset();
@@ -325,7 +326,7 @@ void Controller::tick(const Settings& settings, bool suppressHotkeys) {
     const hotkeys::State keyState = active ? hotkeys::sample() : hotkeys::State{};
     const int action = matcher_.poll(active, settings.bindings, keyState);
     if (action == Decrease || action == Increase) {
-        if (std::isfinite(settings.step) && settings.step > 0 && settings.step <= 10)
+        if (valid_step(settings.step))
             adjust(action == Decrease ? -settings.step : settings.step);
     } else if (action == Restore) {
         restore();

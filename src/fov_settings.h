@@ -9,6 +9,8 @@ constexpr float kMin = 10.0f;
 constexpr float kMax = 180.0f;
 constexpr float kTargetMax = 179.9f; // 180° is singular; never apply it automatically.
 constexpr float kDefault = 67.5f;
+// Config files can specify finer steps than the 0.01-degree UI increments.
+constexpr bool valid_step(double step) { return step > 0.0 && step <= 10.0; }
 enum Action { Decrease, Increase, Restore, Preset1, Preset2, Preset3 };
 
 struct Settings {

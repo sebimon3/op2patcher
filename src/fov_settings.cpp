@@ -1,5 +1,6 @@
 #include "fov_settings.h"
 #include "mini_json.h"
+#include <charconv>
 #include <cmath>
 #include <windows.h>
 
@@ -39,7 +40,10 @@ void load_settings(const JsonValue* object, Settings& settings) {
     double n = 0;
     if (number(object, "desired", n) && n >= kMin && n <= kMax)
         settings.desired = n > kTargetMax ? kTargetMax : static_cast<float>(n);
-    if (number(object, "step", n) && n > 0 && n <= 10) settings.step = (float)n;
+    if (number(object, "step", n) && valid_step(n)) {
+        const float step = static_cast<float>(n);
+        if (step > 0.0f) settings.step = step;
+    }
     if (const JsonValue* values = object->find("presets")) {
         if (values->type == JsonValue::Array) {
             for (size_t i = 0; i < settings.presets.size() && i < values->array.size(); ++i) {
@@ -66,9 +70,11 @@ void load_settings(const JsonValue* object, Settings& settings) {
 }
 
 std::string settings_json(const Settings& settings) {
+    char step[32];
+    const auto formatted = std::to_chars(step, step + sizeof(step), settings.step, std::chars_format::general);
     std::string out = "{\n    \"enabled\": " + std::string(settings.enabledForNextLaunch ? "true" : "false") +
         ",\n    \"desired\": " + std::to_string(settings.desired) +
-        ",\n    \"step\": " + std::to_string(settings.step) + ",\n    \"presets\": [";
+        ",\n    \"step\": " + std::string(step, formatted.ptr) + ",\n    \"presets\": [";
     for (size_t i = 0; i < settings.presets.size(); ++i) {
         if (i) out += ", ";
         out += std::to_string(settings.presets[i]);

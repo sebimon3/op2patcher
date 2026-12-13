@@ -1901,7 +1901,7 @@ static overlay::Result apply_overlay_edit(const overlay::Edit& edit) {
         const auto& settings = edit.fov;
         if (edit.argument > 1 || settings.enabled > 1 || settings.hotkeys > 1 ||
             !(settings.target >= fov::kMin && settings.target <= fov::kTargetMax) ||
-            !(settings.step >= 0.01f && settings.step <= 10.0f) ||
+            !fov::valid_step(settings.step) ||
             !std::all_of(settings.presets.begin(), settings.presets.end(), overlay::valid_fov))
             return Result::Invalid;
         if (edit.argument && g_fov.ready()) {
