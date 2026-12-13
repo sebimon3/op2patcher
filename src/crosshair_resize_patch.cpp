@@ -416,6 +416,46 @@ bool install(HANDLE child, HANDLE file, HANDLE engineFile, Request& r, std::stri
 } // namespace loading
 
 namespace overlay {
+bool install_wiki(HANDLE child, HANDLE file, uint64_t game, HANDLE engineFile,
+                  uint64_t engine, uint64_t& slot, uint64_t& cursorSlot, std::string& error) {
+    slot = cursorSlot = 0;
+    constexpr uint32_t site = 0xaba6fe, native = 0xb1f290;
+    constexpr struct { uint32_t start, size; } spans[] = {
+        {0xaba6f0,0x22}, {native,0x135}, {0xaba280,0x41e}, {0xaba6b0,0x38},
+        {0x54a820,0xee}, {0x84d30,0x18d}, {0xaa49d0,0x52}, {0xb6abc0,0x1b4},
+        {0xb2adc0,0x74}, {0xb2a3a0,0x111}, {0xb2a0b0,0x8b}, {0xb2ee00,0x44f},
+        {0xb3fd00,0x77}, {0xb41cf0,0xc9}, {0xb155d0,0x1fc}, {0xb3fea0,0x509},
+        {0xb30650,0x6e}, {0xaa3020,0x70}, {0xb6a950,0xe5}
+    };
+    for (const auto& span : spans) {
+        if (!verify_renderer(child,file,game,span.start,span.start-0xc00,span.size)) {
+            error = "PDA Wiki: native tabs, drawing or cursor code differs from the verified DLL.";
+            return false;
+        }
+    }
+    if (!verify_renderer(child,engineFile,engine,0xaac00,0xaa000,0x107) ||
+        !verify_renderer(child,engineFile,engine,0xaadc0,0xaa1c0,0x49) ||
+        !verify_renderer(child,engineFile,engine,0xaae60,0xaa260,0x377) ||
+        !verify_renderer(child,engineFile,engine,0xac340,0xab740,0xa8a)) {
+        error = "PDA Wiki: native font rendering differs from the verified EXE.";
+        return false;
+    }
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto relay = direct_relay(system.dwPageSize, game + native);
+    // CUICursor::OnRender has already positioned and updated its widget.
+    // Both RAX and RCX point at it. Preserve Draw's original return address.
+    constexpr std::array<uint8_t,6> draw{0x48,0x8b,0x00,0xff,0x50,0x18};
+    auto cursor = direct_relay(system.dwPageSize,0);
+    std::copy(draw.begin(),draw.end(),cursor.begin()+12);
+    cursor[16] = 0x60; // mov rax,[rax]; jmp [rax+18h]
+    if (install_code(child, game, site, stock_call(site, native), relay.data(), relay.size(),
+                     system.dwPageSize, slot, error) &&
+        install_code(child, game, 0xb6aa2a, draw, cursor.data(), cursor.size(),
+                     system.dwPageSize, cursorSlot, error)) return true;
+    error = "PDA Wiki: tab or cursor relay installation failed (" + error + ")";
+    return false;
+}
 WorldInstall install_decay_world(HANDLE child, HANDLE file, uint64_t renderer,
                                  uint64_t& slot, std::string& error) {
     using namespace artifactdecay::boundary;

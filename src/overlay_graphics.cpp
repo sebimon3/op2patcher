@@ -93,6 +93,19 @@ bool Graphics::draw(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
     return stayOpen;
 }
 
+bool Graphics::draw_wiki(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
+                         wiki::Panel& reader, const wiki::Offer& offer) {
+    if (!init(device)) return false;
+    ContextScope scope(context_);
+    prepare_frame(frame, now);
+    ImGui::GetIO().MouseDrawCursor = false;
+    ImGui::NewFrame();
+    reader.display(device, float(frame.width), float(frame.height), offer);
+    ImGui::Render();
+    ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+    return true;
+}
+
 void Graphics::draw_decay_hud(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
                               const artifactdecay::Hud& hud) {
     if (!hud) return;

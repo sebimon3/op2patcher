@@ -1,6 +1,7 @@
 #pragma once
 
 #include "overlay_panel.h"
+#include "wiki_panel.h"
 #include <d3d9.h>
 
 struct ImGuiContext;
@@ -20,6 +21,8 @@ public:
     Graphics& operator=(const Graphics&) = delete;
     // Only the engine's frame thread may call these functions.
     bool inspect(IDirect3DDevice9& device, Frame& frame);
+    bool draw_wiki(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
+                   wiki::Panel& reader, const wiki::Offer& offer);
     bool draw(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
               const Status& status, Requests& requests, const artifactdecay::Sample& decay = {});
     void draw_decay_hud(IDirect3DDevice9& device, const Frame& frame, uint64_t now,

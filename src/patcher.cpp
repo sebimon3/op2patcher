@@ -428,11 +428,6 @@ namespace patcher {
         if (dynamicFovInstalled) *dynamicFovInstalled = false;
         if (dynamicFovWarning) dynamicFovWarning->clear();
         if (exePath.empty()) { fatalError = "Game executable path is empty."; return false; }
-        if (overlayOptions && (!overlayOptions->session || !childProcess || !childPid ||
-                               !overlay::valid_hotkey(overlayOptions->hotkey))) {
-            fatalError = "Invalid overlay launch settings.";
-            return false;
-        }
 
         bool fovCandidate = enableDynamicFov;
         const auto selected_type = [&](const char* type) {
@@ -445,6 +440,14 @@ namespace patcher {
         const bool thirdPersonCandidate = selected_type("third_person");
         const bool headBobCandidate = selected_type("zero_head_bob");
         const bool loadingCandidate = selected_type(loading::patchId);
+        const bool wikiCandidate = selected_type("pda_wiki");
+        if ((wikiCandidate && !overlayOptions) || (overlayOptions &&
+            (!overlayOptions->session || !childProcess || !childPid ||
+             (!overlay::valid_hotkey(overlayOptions->hotkey) &&
+              !(wikiCandidate && overlayOptions->hotkey == overlay::Hotkey{}))))) {
+            fatalError = "Invalid overlay launch settings.";
+            return false;
+        }
         loading::Request loadingRequest;
         crosshairfallback::Payload loadingPayload;
         bool quickCandidate = selected_type(quickload::patchId);
@@ -461,7 +464,7 @@ namespace patcher {
             if (!quickPayload.verify(reason, quickload::initExport)) disableQuickload(reason);
         }
         const bool decayRequested = selected_type(artifactdecay::patchId);
-        bool decayCandidate = decayRequested && overlayOptions;
+        bool decayCandidate = decayRequested && overlayOptions && overlay::valid_hotkey(overlayOptions->hotkey);
         if (decayRequested && !decayCandidate)
             log_line(log, "Artifact decay: assign an in-game overlay hotkey to use the readout.", true);
         sourcemovement::InitRequest sourceMovementRequest;
@@ -500,13 +503,13 @@ namespace patcher {
         uint64_t liveAddress = 0, unarmedTextureSlot = 0;
         crosshair::LiveSession liveSession;
         const int requiredLoadPatchCount = keyboardCandidate + reticleCandidate + thirdPersonCandidate +
-            headBobCandidate + sourceMovementCandidate + loadingCandidate;
+            headBobCandidate + sourceMovementCandidate + loadingCandidate + wikiCandidate;
         const int loadPatchCount = requiredLoadPatchCount + decayCandidate + quickCandidate;
         const std::string loadPatch = loadPatchCount > 1 ? "Game patches" :
             keyboardCandidate ? "Keyboard layout patch" : thirdPersonCandidate ? "Better third person" :
             headBobCandidate ? "Fix zero head bob" : sourceMovementCandidate ? "Source movement" :
             decayCandidate ? "Artifact decay" : quickCandidate ? "Quickload" :
-            loadingCandidate ? "Enhanced loading screen" : "Crosshair";
+            loadingCandidate ? "Enhanced loading screen" : wikiCandidate ? "PDA Wiki" : "Crosshair";
         crosshairfallback::Payload reticlePayload;
         crosshairfallback::Payload overlayPayload;
         crosshairfallback::Payload thirdPersonPayload;
@@ -569,13 +572,14 @@ namespace patcher {
             }
         }
         std::vector<wchar_t> quickEnvironment;
-        if ((quickCandidate || loadingCandidate) && !quickload::child_environment(quickEnvironment)) {
-            if (loadingCandidate) {
-                fatalError = "Enhanced loading screen: cannot prepare the game launch environment.";
+        if ((quickCandidate || loadingCandidate || wikiCandidate) && !quickload::child_environment(quickEnvironment)) {
+            if (loadingCandidate || wikiCandidate) {
+                fatalError = loadPatch + ": cannot prepare the game launch environment.";
                 return false;
             }
             disableQuickload("Cannot prepare the game launch environment.");
         }
+        const bool preparedEnvironment = quickCandidate || loadingCandidate || wikiCandidate;
         const bool installAtLoad = requiredLoadPatchCount || decayCandidate || quickCandidate;
         if (fovCandidate && !installAtLoad && !verify_file(exePath, widefov::kEngineHash, engineFile, verificationError))
             disableFov(verificationError);
@@ -622,9 +626,9 @@ namespace patcher {
         }
         const char* cwd = workingDir.empty() ? nullptr : workingDir.c_str();
         const DWORD flags = CREATE_SUSPENDED | (installAtLoad ? DEBUG_ONLY_THIS_PROCESS : 0)
-                            | (quickCandidate || loadingCandidate ? CREATE_UNICODE_ENVIRONMENT : 0);
+                            | (preparedEnvironment ? CREATE_UNICODE_ENVIRONMENT : 0);
         if (!CreateProcessA(exePath.c_str(), cmdline.data(), nullptr, nullptr, FALSE,
-                            flags, quickCandidate || loadingCandidate ? quickEnvironment.data() : nullptr, cwd, &si, &pi)) {
+                            flags, preparedEnvironment ? quickEnvironment.data() : nullptr, cwd, &si, &pi)) {
             fatalError = "CreateProcess failed (Win32 error " + std::to_string(GetLastError()) + ").";
             return false;
         }
@@ -685,7 +689,7 @@ namespace patcher {
             } else if (type == "memory") {
                 deferred.push_back(&def);
             } else if (type == "keyboard_layout" || type == "third_person" || type == "zero_head_bob" ||
-                       type == quickload::patchId || type == loading::patchId ||
+                       type == quickload::patchId || type == loading::patchId || type == "pda_wiki" ||
                        type == "source_air_strafing" || type == "source_bunny_hopping" ||
                        type == "source_hold_to_hop" || type == artifactdecay::patchId) {
                 // Verified startup patches are installed outside this loop.
@@ -800,6 +804,12 @@ namespace patcher {
                     sourceMovementRequest.game = xrBase;
                     if (!sourcemovement::install(pi.hProcess, startupGameFile.value, xrBase,
                             sourceMovementRequest.features, sourceMovementRequest.slots, error)) return false;
+                }
+                if (wikiCandidate) {
+                    if (!overlay::install_wiki(pi.hProcess, startupGameFile.value, xrBase,
+                                               engineFile.value, gameBase, overlayRequest.wikiSlot,
+                                               overlayRequest.wikiCursorSlot, error)) return false;
+                    overlayRequest.wikiGame = xrBase;
                 }
                 if (decayCandidate && !overlay::install_decay(pi.hProcess, startupGameFile.value, xrBase,
                                                               overlayRequest.decaySlot, error))

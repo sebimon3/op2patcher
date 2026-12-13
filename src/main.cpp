@@ -36,6 +36,7 @@
 #include "source_movement.h"
 #include "source_movement_math.h"
 #include "overlay_session.h"
+#include "wiki_host.h"
 #include "artifact_decay_config.h"
 #include "artifact_decay_ui.h"
 #include "third_person_config.h"
@@ -96,6 +97,7 @@ static crosshair::LiveSession g_crosshairLive;
 static overlay::Session g_overlay;
 static hotkeys::Binding g_overlayHotkey;
 static std::string g_overlayWarning;
+static wiki::Host g_wiki;
 static DWORD g_overlayPid = 0;
 static uint32_t g_overlayRunningPatches = 0;
 static std::optional<float> g_fovBeforeDrag;
@@ -197,6 +199,7 @@ static uint32_t overlay_patch(const std::string& id) {
     if (id == headbob::patchId) return overlay::ZeroHeadBob;
     if (id == artifactdecay::patchId) return overlay::ArtifactDecay;
     if (id == loading::patchId) return overlay::LoadingScreen;
+    if (id == "pda_wiki") return overlay::PdaWiki;
     if (id == sourcemovement::patchId) return overlay::SourceAirStrafing;
     if (id == sourcemovement::hopPatchId) return overlay::SourceBunnyHopping;
     if (id == sourcemovement::holdPatchId) return overlay::SourceHoldToHop;
@@ -416,11 +419,25 @@ static bool save_config() {
     return false;
 }
 
+// Share the package probe between the desktop and overlay. Always recheck
+// on an enable request and at launch, even within the display cache window.
+static bool wiki_available(bool refresh = false) {
+    static ULONGLONG nextCheck = 0;
+    static bool installed = false;
+    const auto now = GetTickCount64();
+    if (refresh || now >= nextCheck) {
+        installed = wiki::Host::installed();
+        nextCheck = now + 2000;
+    }
+    return installed;
+}
+
 static overlay::Result commit_patch_selection(size_t index, bool enabled) {
     using overlay::Result;
     if (index >= g_app.enabled.size()) return Result::Invalid;
-    if (enabled && overlay_patch(g_app.definitions[index].str("id")) == overlay::SourceHoldToHop &&
-        !patch_enabled(overlay::SourceBunnyHopping))
+    const auto bit = overlay_patch(g_app.definitions[index].str("id"));
+    if (enabled && bit == overlay::PdaWiki && !wiki_available(true)) return Result::Invalid;
+    if (enabled && bit == overlay::SourceHoldToHop && !patch_enabled(overlay::SourceBunnyHopping))
         return Result::Invalid;
     const bool previous = g_app.enabled[index];
     if (previous == enabled) return Result::Ok;
@@ -558,6 +575,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             cancel_desktop_view_preview();
             cancel_overlay_preview();
             g_overlay.reset();
+            g_wiki.reset();
             g_crosshairLive.reset();
             g_viewLive.reset();
             // Detach runtime controllers before the window/render teardown. Both
@@ -993,7 +1011,8 @@ static void render_movement_tab() {
 
 static void draw_startup_checkbox(overlay::Patch patch, const char* label) {
     const size_t index = overlay_patch_index(patch);
-    const bool available = index < g_app.enabled.size();
+    const bool missingBrowser = patch == overlay::PdaWiki && !wiki_available();
+    const bool available = index < g_app.enabled.size() && !missingBrowser;
     const bool running = (g_overlayRunningPatches & patch) != 0;
     bool enabled = available && g_app.enabled[index];
     ImGui::BeginDisabled(!available);
@@ -1008,7 +1027,9 @@ static void draw_startup_checkbox(overlay::Patch patch, const char* label) {
     }
     ImGui::EndDisabled();
     if (!available) {
-        text_colored_wrapped(TEXT_WARNING, "Unavailable in patches.json.");
+        text_colored_wrapped(TEXT_WARNING, missingBrowser ?
+            "Install the optional Wiki package (wiki/libcef.dll and supporting files)." :
+            "Unavailable in patches.json.");
         return;
     }
     ImGui::SameLine();
@@ -1056,6 +1077,9 @@ static void render_others_tab() {
     ImGui::SeparatorText("Loading");
     draw_startup_checkbox(overlay::LoadingScreen, "Enhanced loading screen");
     text_disabled_wrapped("Keep one picture per load and show each stage, live object counts and a segmented progress bar.");
+    ImGui::SeparatorText("PDA");
+    draw_startup_checkbox(overlay::PdaWiki, "PDA Wiki (experimental)");
+    if (wiki_available()) text_disabled_wrapped("Preloads Fandom at game launch. Closes after 30 minutes outside Wiki.");
 
     ImGui::Spacing();
     ImGui::SeparatorText("Artifact decay");
@@ -1371,11 +1395,18 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
     std::string fovWarning;
     overlay::LaunchOptions overlayOptions{&g_overlay};
     std::copy(g_overlayHotkey.keys.begin(), g_overlayHotkey.keys.end(), overlayOptions.hotkey.begin());
-    bool ok = patcher::launch_game(g_app.exePath, g_app.workingDir, selected,
+    auto active = selected;
+    bool wantWiki = std::find(active.begin(), active.end(), "pda_wiki") != active.end();
+    if (wantWiki && !wiki_available(true)) {
+        active.erase(std::remove(active.begin(), active.end(), "pda_wiki"), active.end());
+        g_app.log.push_back({"PDA Wiki unavailable: browser package missing.", true});
+        wantWiki = false;
+    }
+    bool ok = patcher::launch_game(g_app.exePath, g_app.workingDir, active,
         g_app.definitions, g_app.log, fatal,
         &childProcess, &childPid, wantFov, &fovInstalled, &fovWarning,
         unarmedScale, armedProfile, options,
-        g_overlayHotkey.keys.empty() ? nullptr : &overlayOptions, &g_viewSettings, &g_viewLive,
+        g_overlayHotkey.keys.empty() && !wantWiki ? nullptr : &overlayOptions, &g_viewSettings, &g_viewLive,
         g_sourceAirAcceleration, &quickloadStatus, startupSave);
     g_unarmedScaleInstalled = ok ? unarmedScale : 0;
     g_unarmedTextureInstalled = ok && request.texture;
@@ -1394,7 +1425,7 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
         g_autowalk.attach(childProcess, childPid);
         g_overlayPid = g_overlay.status() ? childPid : 0;
         g_overlayRunningPatches = 0;
-        for (const auto& id : selected) g_overlayRunningPatches |= overlay_patch(id);
+        for (const auto& id : active) g_overlayRunningPatches |= overlay_patch(id);
         if (!(g_overlayRunningPatches & overlay::SourceBunnyHopping))
             g_overlayRunningPatches &= ~overlay::SourceHoldToHop;
         childProcess = nullptr; // primary handle ownership transferred
@@ -1504,7 +1535,7 @@ static void render_patch_row(size_t index, const std::string& name, const std::s
 }
 
 static bool is_listed_patch(size_t index, size_t viewPatch) {
-    constexpr uint32_t otherTabs = overlay::ArtifactDecay | overlay::LoadingScreen | sourceMovementPatches;
+    constexpr uint32_t otherTabs = overlay::ArtifactDecay | overlay::LoadingScreen | overlay::PdaWiki | sourceMovementPatches;
     return index != viewPatch && !(overlay_patch(g_app.definitions[index].str("id")) & otherTabs);
 }
 
@@ -1807,7 +1838,8 @@ static overlay::Result set_overlay_patch(uint32_t argument) {
     const auto bit = argument >> 1;
     if (bit != overlay::FocusPause && bit != overlay::CursorClip && bit != overlay::WindowsLayout &&
         bit != overlay::ZeroHeadBob && bit != overlay::SourceAirStrafing && bit != overlay::SourceBunnyHopping &&
-        bit != overlay::SourceHoldToHop && bit != overlay::ArtifactDecay && bit != overlay::LoadingScreen)
+        bit != overlay::SourceHoldToHop && bit != overlay::ArtifactDecay && bit != overlay::LoadingScreen &&
+        bit != overlay::PdaWiki)
         return Result::Invalid;
     return commit_patch_selection(overlay_patch_index(bit), (argument & 1u) != 0);
 }
@@ -1945,6 +1977,7 @@ static overlay::View overlay_view() {
     view.runningPatches = g_overlayRunningPatches;
     for (size_t i = 0; i < g_app.definitions.size(); ++i) {
         const auto bit = overlay_patch(g_app.definitions[i].str("id"));
+        if (bit == overlay::PdaWiki && !wiki_available()) continue;
         view.availablePatches |= bit;
         if (g_app.enabled[i]) view.savedPatches |= bit;
     }
@@ -1966,6 +1999,14 @@ static void service_overlay(bool interactive) {
     if (!status) return;
     const auto* requests = g_overlay.requests();
     const bool accepting = interactive && !g_autowalk.walking();
+    if (g_overlayRunningPatches & overlay::PdaWiki) {
+        const auto offer = g_wiki.tick(interactive && overlay::fresh(GetTickCount64(),
+            requests->wikiFrame.load(std::memory_order_acquire), overlay::inputTimeout));
+        wiki::Offer prior;
+        uint32_t ticket = 0;
+        if (!status->wikiOffer.read(prior, ticket) || std::memcmp(&prior, &offer, sizeof(offer)))
+            status->wikiOffer.publish(offer);
+    }
     const bool panelOpen = accepting && overlay::fresh(GetTickCount64(),
         requests->panelFrame.load(std::memory_order_acquire), overlay::inputTimeout);
     overlay::Edit edit;
@@ -2021,6 +2062,7 @@ static void tick_game_session() {
     g_autowalk.tick(g_autowalkOpts, interactive);
     if (!g_autowalk.attached()) {
         g_overlay.reset();
+        g_wiki.reset();
         g_overlayPid = 0;
         g_overlayRunningPatches = 0;
         g_crosshairLive.reset();

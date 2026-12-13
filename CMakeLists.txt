@@ -31,7 +31,7 @@ add_library(op2_armed_reticle SHARED
     src/quickload_runtime.cpp
     src/crosshair_armed_entry.asm src/crosshair_armed_frame.cpp src/crosshair_armed_payload.cpp
     src/crosshair_fallback_render.cpp ${crosshair_common}
-    src/overlay_runtime.cpp src/overlay_graphics.cpp src/overlay_panel.cpp src/artifact_decay.cpp
+    src/overlay_runtime.cpp src/overlay_graphics.cpp src/overlay_panel.cpp src/wiki_panel.cpp src/artifact_decay.cpp
     src/artifact_decay_boundary.cpp src/artifact_decay_world_draw.cpp src/third_person_runtime.cpp
     src/head_bob_runtime.cpp src/source_movement_runtime.cpp src/source_movement_mesh_entry.asm ${ui_common}
     ${imgui}/imgui.cpp ${imgui}/imgui_draw.cpp ${imgui}/imgui_tables.cpp ${imgui}/imgui_widgets.cpp
@@ -53,7 +53,7 @@ add_dependencies(generate_launcher_payload_hash op2_armed_reticle)
 
 add_executable(op2_launcher WIN32
     src/launcher.rc
-    src/main.cpp src/game_paths.cpp src/patcher.cpp src/wide_fov_patch.cpp src/third_person_live_session.cpp
+    src/main.cpp src/wiki_host.cpp src/game_paths.cpp src/patcher.cpp src/wide_fov_patch.cpp src/third_person_live_session.cpp
     src/keyboard_layout_patch.cpp src/startup_debugger.cpp src/fov_controller.cpp src/fov_settings.cpp
     src/autowalk.cpp src/autowalk_state.cpp ${ui_common}
     src/crosshair_config.cpp src/crosshair_resize_patch.cpp src/crosshair_fallback_loader.cpp

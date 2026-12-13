@@ -4,6 +4,7 @@
 #include "fov_settings.h"
 #include "crosshair_live.h"
 #include "settings_channel.h"
+#include "wiki_channel.h"
 #include "third_person_settings.h"
 #include "source_movement_math.h"
 
@@ -47,6 +48,7 @@ enum Patch : uint32_t {
     SourceHoldToHop = 128u,
     ArtifactDecay = 256u,
     LoadingScreen = 512u,
+    PdaWiki = 1024u,
 };
 
 struct FovOptions {
@@ -97,6 +99,7 @@ struct Status {
     std::atomic<uint64_t> heartbeat{0};
     Channel<View> view;
     std::atomic<uint64_t> ack{0};
+    Channel<wiki::Offer> wikiOffer;
 };
 
 struct Requests {
@@ -105,6 +108,7 @@ struct Requests {
     // Drag previews may be overwritten by a newer sample or by the final edit.
     // Once the panel publishes a final edit, it waits for its acknowledgment.
     Channel<Edit> edit;
+    std::atomic<uint64_t> wikiFrame{0};
 };
 
 static_assert(sizeof(std::atomic<uint64_t>) == 8 && std::atomic<uint64_t>::is_always_lock_free);

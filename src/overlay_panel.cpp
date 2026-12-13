@@ -195,7 +195,7 @@ void Panel::draw_patch_states(bool busy, bool movement) {
 void Panel::draw_startup_checkbox(bool busy, Patch patch, const char* label) {
     const bool available = haveView_ && (latest_.availablePatches & patch);
     const bool running = haveView_ && (latest_.runningPatches & patch);
-    bool enabled = (savedPatchesDraft_ & patch) != 0;
+    bool enabled = available && (savedPatchesDraft_ & patch) != 0;
     ImGui::BeginDisabled(busy || !available);
     if (ImGui::Checkbox(label, &enabled) &&
         send({Action::SetPatch, (patch << 1) | (enabled ? 1u : 0u)})) {
@@ -204,7 +204,8 @@ void Panel::draw_startup_checkbox(bool busy, Patch patch, const char* label) {
     }
     ImGui::EndDisabled();
     if (!available) {
-        text_wrapped("Unavailable in patches.json.");
+        text_wrapped(patch == PdaWiki ? "Requires the optional Wiki package and PDA Wiki definition." :
+                     "Unavailable in patches.json.");
     } else {
         ImGui::TextColored(enabled != running ? warning : muted, "This game: %s    Next launch: %s",
                            running ? "On" : "Off", enabled ? "On" : "Off");
@@ -218,6 +219,10 @@ void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {
 
     ImGui::SeparatorText("Loading");
     draw_startup_checkbox(busy, LoadingScreen, "Enhanced loading screen");
+    ImGui::SeparatorText("PDA");
+    draw_startup_checkbox(busy, PdaWiki, "PDA Wiki (experimental)");
+    if (haveView_ && (latest_.availablePatches & PdaWiki))
+        text_wrapped("Preloads Fandom at game launch. Closes after 30 minutes outside Wiki.");
 
     ImGui::SeparatorText("Artifact decay");
     draw_startup_checkbox(busy, ArtifactDecay, "Enable artifact decay readout##artifact_decay_master");

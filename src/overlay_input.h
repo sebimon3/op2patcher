@@ -143,7 +143,8 @@ public:
     Result process(Device device, const Event* input, std::size_t count,
                    bool host_available, bool physical_all_up,
                    RoutedEvent* output, std::size_t output_capacity,
-                   std::uint64_t now = 0, bool mouse_recovering = false) {
+                   std::uint64_t now = 0, bool mouse_recovering = false,
+                   bool open_reader = false, bool reading = false) {
         Result result;
         result.phase = phase_;
         if (count > kMaxInputEvents || (count != 0 && (!input || !output))) {
@@ -169,6 +170,8 @@ public:
             hotkey_armed_ = false;
         }
         if (!host_available && phase_ == Phase::Open) begin_closing(0, output, out);
+        if (open_reader && phase_ == Phase::Closed && host_available && device == Device::Mouse)
+            begin_opening(static_cast<std::uint32_t>(now), output, out);
         if (waiting_for_mouse(now) && host_available && device == Device::Mouse)
             begin_opening(static_cast<std::uint32_t>(now), output, out);
 
@@ -190,7 +193,7 @@ public:
                     if (logical) {
                         if (down) key_down_[logical] = true;
                         else key_down_[logical] = any_scan_for_vk_down(logical);
-                        const bool shortcut = edge && hotkey_valid_ && hotkey_armed_ &&
+                        const bool shortcut = !reading && edge && hotkey_valid_ && hotkey_armed_ &&
                             can_recognize && is_hotkey_key(logical) && matches_hotkey();
                         if (phase_ == Phase::Open && (shortcut || (edge && logical == 0x1b))) {
                             begin_closing(event.timestamp, output, out);

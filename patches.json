@@ -95,6 +95,12 @@
     "type": "loading_screen"
   },
   {
+    "id": "pda_wiki",
+    "name": "PDA Wiki (experimental)",
+    "description": "Preloads the online OP2 Wiki at game launch. The browser closes after 30 minutes outside Wiki.",
+    "type": "pda_wiki"
+  },
+  {
     "id": "quickload",
     "name": "Accelerated quickload (experimental)",
     "description": "Speeds up repeated loads on the current level. Applies next launch.",
