@@ -70,6 +70,7 @@ constexpr std::uint64_t kMouseRecoveryMs = 150;
 constexpr std::size_t kMaxHotkeyKeys = 8;
 using Hotkey = std::array<std::uint8_t, kMaxHotkeyKeys>;
 using ScanToVk = std::array<std::uint8_t, kKeyboardControls>;
+using ScreenshotKeys = std::array<bool, kKeyboardControls>;
 constexpr std::uint32_t kMouseButton0Offset = 12; // DIMOFS_BUTTON0
 constexpr std::uint32_t kMouseButton7Offset = 19; // DIMOFS_BUTTON7
 
@@ -95,8 +96,7 @@ public:
     void request_close() {
         deferred_open_.reset();
         hotkey_armed_ = false;
-        // All forwarded controls were released on opening. The caller still
-        // owes any queued deliveries and must gate rearming on that drain.
+        // The next poll releases any screenshot key held across a PDA close.
         if (phase_ == Phase::Open) phase_ = Phase::Closing;
     }
     void set_scan_to_vk(const ScanToVk& mapping, bool editing = false) {
@@ -144,7 +144,8 @@ public:
                    bool host_available, bool physical_all_up,
                    RoutedEvent* output, std::size_t output_capacity,
                    std::uint64_t now = 0, bool mouse_recovering = false,
-                   bool open_reader = false, bool reading = false, bool editing = false) {
+                   bool open_reader = false, bool reading = false, bool editing = false,
+                   const ScreenshotKeys& screenshots = {}) {
         Result result;
         result.phase = phase_;
         if (count > kMaxInputEvents || (count != 0 && (!input || !output))) {
@@ -164,6 +165,7 @@ public:
         }
 
         std::size_t out = 0;
+        if (phase_ == Phase::Closing && active_count_) release_forwarded(now, output, out);
         const bool can_recognize = host_available || mouse_recovering;
         if (!can_recognize) {
             deferred_open_.reset();
@@ -187,6 +189,16 @@ public:
                 const bool was_down = offset < kKeyboardControls && scan_down_[offset];
                 const bool edge = down && !was_down;
                 if (offset < kKeyboardControls) scan_down_[offset] = down;
+                // Only a new physical press in the reader may reach the game.
+                // Track it like stock input so a focus loss or tab exit balances it.
+                if (reading && phase_ == Phase::Open && offset < kKeyboardControls &&
+                    (screenshots[offset] || keys_[offset].down)) {
+                    if ((edge && !keys_[offset].down) || (!down && keys_[offset].down)) {
+                        append(device, output, out, event);
+                        update_forwarded(device, event);
+                    }
+                    continue;
+                }
                 if (vk) {
                     if (edge) consumed_shortcut_[offset] = false;
                     const auto logical = normalize_vk(vk);

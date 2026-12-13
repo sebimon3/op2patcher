@@ -275,6 +275,7 @@ void Panel::editor(Note& n, float s) {
         if (confirm_) confirm_ = false;
         else {
             n.archived = !n.archived;
+            n.pinned = false;
             choose_first();
             ImGui::PopID();
             return;

@@ -385,6 +385,31 @@ void feed_mouse(const Event& event) {
         runtime.graphics.button(event.offset - DIMOFS_BUTTON0, (event.data & overlay_input::kPressed) != 0);
 }
 
+// Read the live primary and secondary bindings on the engine input thread.
+// The action/descriptor layout is shared with Autowalk's StateReader.
+overlay_input::ScreenshotKeys screenshot_keys(uintptr_t game) noexcept {
+    overlay_input::ScreenshotKeys keys{};
+    if (!game) return keys;
+    constexpr unsigned action = 48;
+    const auto descriptor = game + 0xd16400 + action * 16;
+    const auto row = reinterpret_cast<const uintptr_t*>(game + 0xd44a70 + action * 24);
+    __try {
+        if (row[0] != descriptor || *reinterpret_cast<const int*>(descriptor + 8) != action ||
+            *reinterpret_cast<const uintptr_t*>(descriptor) != game + 0xbd69b8 ||
+            std::memcmp(reinterpret_cast<const void*>(game + 0xbd69b8), "screenshot", 11)) return {};
+        for (int i = 1; i <= 2; ++i) {
+            const auto key = row[i];
+            if (!key) continue;
+            if (key < game + 0xd16000 || key > game + 0xd63fa8 - 12 || key % 8) return {};
+            const auto scan = *reinterpret_cast<const unsigned*>(key + 8);
+            if (scan && scan < keys.size()) keys[scan] = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return {};
+    }
+    return keys;
+}
+
 HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICEOBJECTDATA* events,
                DWORD* count, DWORD flags) noexcept {
     const DWORD capacity = count ? *count : 0;
@@ -470,9 +495,11 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
         std::any_of(original.begin(), original.begin()+*count, [](const Event& e) {
             return e.offset == DIMOFS_BUTTON0 && (e.data & overlay_input::kPressed);
         });
+    const auto screenshots = available && runtime.reader.active && source == Device::Keyboard && *count
+        ? screenshot_keys(wikiGame) : overlay_input::ScreenshotKeys{};
     const auto filtered = runtime.input.process(source, original.data(), *count, available, releaseReady,
                                                 routed.data(), routed.size(), now, mouseRecovering,
-                                                openReader, runtime.reader.active, runtime.reader.showingNotes);
+                                                openReader, runtime.reader.active, runtime.reader.showingNotes, screenshots);
     if (filtered.overflow) {
         // Bounded input plus the statically sized output makes this impossible.
         runtime.disabled = true;
@@ -483,7 +510,8 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
         const auto& item = routed[i];
         auto& pending = runtime.pending[static_cast<unsigned>(item.device)];
         // A transition can add at most kMaxControls releases and one native
-        // batch. Modal mode adds no events, and rearming waits for both drains.
+        // batch. Screenshot forwarding adds at most one event per input;
+        // rearming waits for both drains.
         pending.append(item.event);
     }
     const auto inputCount = *count;
@@ -493,6 +521,7 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
     } else if (runtime.reader.active && input_open()) {
         for (size_t i = 0; i < inputCount; ++i) {
             const auto& e = original[i];
+            if (source == Device::Keyboard && e.offset < screenshots.size() && screenshots[e.offset]) continue;
             auto& reader = runtime.reader;
             if (reader.selection>=0) break;
             const bool down = (e.data & overlay_input::kPressed)!=0;

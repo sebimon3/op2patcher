@@ -6,6 +6,7 @@
 #include "wiki_channel.h"
 #include <algorithm>
 #include <string>
+#include <string_view>
 
 namespace {
 using namespace wiki;
@@ -37,7 +38,7 @@ constexpr char readerLayout[] = R"js((()=>{
       .page-side-tools, .page-header__actions, .wikia-bar, #WikiaBar,
       #top_leaderboard, #top_boxad, .notifications-placeholder {display:none!important}
       body {margin:0!important;padding:40px 0 0!important}
-      [data-op2-wrap] > :not([data-op2-wrap],[data-op2-page],#op2-search) {display:none!important}
+      [data-op2-wrap] > :not([data-op2-wrap],[data-op2-page],#op2-search,#op2-image) {display:none!important}
       [data-op2-wrap]:not(body) {display:block!important;position:static!important;
         margin:0!important;padding:0!important;width:100%!important;max-width:none!important;
         min-height:0!important;height:auto!important;transform:none!important}
@@ -49,8 +50,18 @@ constexpr char readerLayout[] = R"js((()=>{
         color:#dfbc76;font:bold 16px Arial;box-shadow:0 2px 6px #0007}
       #op2-search input {width:50%;height:29px;font:16px Arial;padding:0 10px;
         border:1px solid #878b72;border-radius:4px;background:#faf6e9;color:#20221f}
-      #op2-search button {font:bold 15px Arial;color:#f5deb3;background:#41483c;
+      #op2-search button, #op2-image button {font:bold 15px Arial;color:#f5deb3;background:#41483c;
         border:1px solid #999578;padding:4px 16px;border-radius:4px;cursor:pointer}
+      #op2-image {position:fixed;inset:0;margin:0;padding:0;border:none;width:100%;height:100%;
+        max-width:none;max-height:none;background:#101411f5;color:#dfbc76;overflow:hidden}
+      #op2-image header {height:40px;display:flex;align-items:center;gap:12px;padding:0 12px;
+        background:#1b201d;font:bold 16px Arial}
+      #op2-image span {flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      #op2-image div {height:calc(100% - 40px);overflow:hidden;touch-action:none}
+      #op2-image img, #op2-image iframe {display:block;width:100%;height:100%;max-width:none;border:0;object-fit:contain;user-select:none}
+      .op2-play {display:block;width:100%;height:100%;min-height:90px;background:#1b201d;color:#dfbc76;
+        border:1px solid #999578;cursor:pointer;font:bold 18px Arial}
+      .op2-play:hover {background:#41483c}
       html {scroll-padding-top:42px}
     `;
     document.head.append(style);
@@ -65,14 +76,163 @@ constexpr char readerLayout[] = R"js((()=>{
     form.action='https://op-2.fandom.com/wiki/Special:Search';
     form.innerHTML='OP-2 WIKI <input name="query" placeholder="Search this wiki" maxlength="160" autocomplete="off" required><button>Search</button>';
     document.body.append(form);
+
+    // Gallery thumbnails identify a Fandom file, not a YouTube video.
+    async function galleryVideo(name, signal) {
+        const query=new URLSearchParams({action:'query',prop:'imageinfo',iiprop:'metadata|mime',
+            format:'json',titles:'File:'+name});
+        const response=await fetch('/api.php?'+query,{signal,redirect:'error'});
+        if (!response.ok) return;
+        const pages=Object.values((await response.json()).query.pages);
+        if (pages.length!==1 || pages[0].ns!==6) return;
+        const info=pages[0].imageinfo?.[0];
+        if (info?.mime==='video/youtube')
+            return info.metadata?.find(item=>item.name==='videoId')?.value;
+    }
+
+    async function showVideo(event,id,name) {
+        if (!event.isTrusted || document.hidden || document.getElementById('op2-image')) return;
+        const viewer=document.createElement('dialog');
+        viewer.id='op2-image';
+        viewer.dataset.video='';
+        viewer.innerHTML=`<header><span>YouTube</span><button>Close</button></header>
+            <div><span>Loading video...</span></div>`;
+        const request=new AbortController();
+        viewer.querySelector('button').onclick=()=>viewer.close();
+        viewer.onclose=()=>{request.abort(); viewer.remove();};
+        document.body.append(viewer);
+        viewer.showModal();
+        if (name) {
+            const timeout=setTimeout(()=>request.abort(),10000);
+            try { id=await galleryVideo(name,request.signal); }
+            catch { id=null; }
+            finally { clearTimeout(timeout); }
+        }
+        if (!viewer.isConnected || !viewer.open || document.hidden) return;
+        const body=viewer.querySelector('div');
+        if (typeof id!=='string' || !/^[\w-]{11}$/.test(id)) {
+            body.textContent='Video unavailable. Only YouTube videos are supported.';
+            return;
+        }
+        body.innerHTML='<iframe title="YouTube video" allow="autoplay" referrerpolicy="strict-origin-when-cross-origin"></iframe>';
+        body.querySelector('iframe').src='https://www.youtube-nocookie.com/embed/'+id+'?autoplay=1&mute=1&fs=0';
+    }
+    window.addEventListener('click',event=>{
+        const link=event.target.closest?.('.mw-parser-output a.video-thumbnail');
+        const name=link?.querySelector('img[data-video-name]')?.dataset.videoName;
+        if (!name || name.includes('|') || name.length>255) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        showVideo(event,null,name);
+    },true);
+
+    // Replace the blocked inline players without loading third-party previews.
+    for (const frame of document.querySelectorAll('.mw-parser-output iframe[src]')) {
+        if (!URL.canParse(frame.src)) continue;
+        const source=new URL(frame.src);
+        const id=source.pathname.match(/^\/embed\/([\w-]{11})$/)?.[1];
+        if (!id || source.origin!=='https://www.youtube.com') continue;
+        const play=document.createElement('button');
+        play.className='op2-play';
+        play.type='button';
+        play.textContent='\u25b6  Play video (YouTube)';
+        play.style.height=frame.height+'px';
+        frame.replaceWith(play);
+        play.onclick=event=>showVideo(event,id);
+    }
+    window.addEventListener('pagehide',()=>document.querySelector('#op2-image[data-video]')?.remove());
+
+    // Fandom puts the gallery icon over the thumbnail. Handle either target,
+    // leaving images that link to other articles and video previews alone.
+    window.addEventListener('click',event=>{
+        const link=event.target.closest?.('a[href]');
+        if (!link || !link.closest('.mw-parser-output, #mw-content-text') ||
+            link.closest('.video, .video-thumbnail, [data-video-key]')) return;
+        const thumb=link.querySelector('img');
+        if (!thumb) return;
+        const url=new URL(link.href,document.baseURI);
+        if (!['https://static.wikia.nocookie.net','https://static.wikia.com'].includes(url.origin) ||
+            url.username || url.password || !/\.(png|jpe?g|gif|webp|avif|bmp|svg)(\/revision\/|$)/i.test(url.pathname)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const viewer=document.createElement('dialog');
+        viewer.id='op2-image';
+        viewer.innerHTML=`<header><span></span><button>Fit</button><button>Close</button></header>
+          <div><img draggable="false"></div>`;
+        const title=viewer.querySelector('span'), image=viewer.querySelector('img');
+        const [fit,close]=viewer.querySelectorAll('button');
+        const area=image.parentElement;
+        title.textContent=thumb.alt || link.title || 'Image';
+        image.alt=title.textContent;
+        image.onerror=()=>{
+            image.onerror=null;
+            title.textContent+=' (preview only)';
+            image.src=thumb.currentSrc || thumb.src;
+        };
+        image.src=url.href;
+        let zoom=1, x=0, y=0, drag;
+        function position() {
+            const dx=area.clientWidth*(zoom-1)/2, dy=area.clientHeight*(zoom-1)/2;
+            x=Math.max(-dx,Math.min(dx,x));
+            y=Math.max(-dy,Math.min(dy,y));
+            image.style.transform=`translate(${x}px,${y}px) scale(${zoom})`;
+        }
+        fit.onclick=()=>{zoom=1;position()};
+        close.onclick=()=>viewer.close();
+        viewer.onclose=()=>viewer.remove();
+        area.onwheel=e=>{
+            e.preventDefault();
+            const next=Math.max(1,Math.min(6,zoom*(e.deltaY<0?1.25:0.8)));
+            const rect=area.getBoundingClientRect();
+            x+=(e.clientX-rect.left-rect.width/2-x)*(1-next/zoom);
+            y+=(e.clientY-rect.top-rect.height/2-y)*(1-next/zoom);
+            zoom=next;
+            position();
+        };
+        area.onpointerdown=e=>{
+            area.setPointerCapture(e.pointerId);
+            drag={left:e.clientX,top:e.clientY,x,y,moved:false};
+        };
+        area.onpointermove=e=>{
+            if (!drag || !e.buttons) return;
+            const dx=e.clientX-drag.left, dy=e.clientY-drag.top;
+            if (Math.abs(dx)+Math.abs(dy)>4) drag.moved=true;
+            if (drag.moved) {x=drag.x+dx;y=drag.y+dy;position()}
+        };
+        area.onpointerup=()=>{if (drag && !drag.moved) viewer.close();drag=null};
+        area.onlostpointercapture=()=>{drag=null};
+        document.body.append(viewer);
+        viewer.showModal();
+    },true);
 })())js";
 
-bool allowed(const CefString& url, bool asset = false) {
+bool player(const CefString& url) {
+    const auto text=url.ToString();
+    constexpr std::string_view prefix="https://www.youtube-nocookie.com/embed/";
+    constexpr std::string_view suffix="?autoplay=1&mute=1&fs=0";
+    return text.starts_with(prefix) && text.ends_with(suffix) &&
+        text.size()==prefix.size()+11+suffix.size() &&
+        text.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-",prefix.size())==prefix.size()+11;
+}
+
+bool allowed(const CefString& url, bool asset = false, bool video = false) {
     CefURLParts parts;
     if (!CefParseURL(url, parts) || CefString(&parts.scheme) != "https" ||
         parts.username.length || parts.password.length ||
         (parts.port.length && CefString(&parts.port) != "443")) return false;
     const auto host = CefString(&parts.host).ToString();
+    // The embedded player needs these two resources to continue streaming
+    // beyond its initial buffer. Keep them scoped to the visible player.
+    if (video && host=="www.google.com") {
+        const auto path=CefString(&parts.path).ToString();
+        return path.starts_with("/js/th/") && path.ends_with(".js") &&
+            path.find('/',7)==std::string::npos;
+    }
+    if (video && host=="jnn-pa.googleapis.com")
+        return CefString(&parts.path).ToString().starts_with("/$rpc/google.internal.waa.v1.Waa/");
+    if (video) return host=="www.youtube-nocookie.com" || host=="www.youtube.com" ||
+        host=="i.ytimg.com" || host=="s.ytimg.com" || host.ends_with(".googlevideo.com") ||
+        host=="fonts.gstatic.com" || host=="yt3.ggpht.com";
     return host == "op-2.fandom.com" || (asset && (host == "static.wikia.nocookie.net" ||
         host == "static.wikia.com" || host == "services.fandom.com" || host == "fonts.gstatic.com"));
 }
@@ -136,14 +296,23 @@ public:
         CefPostDelayedTask(TID_UI, this, hidden_ ? 50 : 16);
     }
     bool OnBeforeBrowse(Browser, Frame frame, Request request, bool, bool) override {
-        return !frame->IsMain() || !allowed(request->GetURL());
+        if (frame->IsMain()) return !allowed(request->GetURL());
+        const auto parent=frame->GetParent();
+        if (!parent || !parent->IsMain() || !allowed(parent->GetURL()) ||
+            !(session_&1) || GetTickCount64()>clickUntil_ || !player(request->GetURL())) return true;
+        clickUntil_=0;
+        return false;
     }
     CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(Browser, Frame, Request, bool,
         bool, const CefString&, bool&) override { return this; }
-    cef_return_value_t OnBeforeResourceLoad(Browser, Frame, Request request, CefRefPtr<CefCallback>) override {
+    cef_return_value_t OnBeforeResourceLoad(Browser, Frame frame, Request request, CefRefPtr<CefCallback>) override {
         auto type = request->GetResourceType();
-        return type != RT_SUB_FRAME && type != RT_MEDIA &&
-            allowed(request->GetURL(), type != RT_MAIN_FRAME) ? RV_CONTINUE : RV_CANCEL;
+        if (type==RT_MAIN_FRAME) return allowed(request->GetURL()) ? RV_CONTINUE : RV_CANCEL;
+        if (type==RT_SUB_FRAME) return player(request->GetURL()) && (page_.session.load()&1) ? RV_CONTINUE : RV_CANCEL;
+        if (frame && !frame->IsMain())
+            return (page_.session.load()&1) && player(frame->GetURL()) &&
+                allowed(request->GetURL(),true,true) ? RV_CONTINUE : RV_CANCEL;
+        return type != RT_MEDIA && allowed(request->GetURL(),true) ? RV_CONTINUE : RV_CANCEL;
     }
     bool OnBeforePopup(Browser browser, Frame, int, const CefString& url, const CefString&,
         cef_window_open_disposition_t, bool gesture, const CefPopupFeatures&, CefWindowInfo&,
@@ -215,6 +384,9 @@ private:
         const bool changed = session != session_;
         const auto host = browser_->GetHost();
         if (changed && (session_ & 1)) {
+            clickUntil_=0;
+            if (const auto main=browser_->GetMainFrame())
+                main->ExecuteJavaScript("document.querySelector('#op2-image[data-video]')?.remove()",main->GetURL(),0);
             host->SendCaptureLostEvent();
             host->SendMouseMoveEvent(CefMouseEvent{}, true);
             host->SetFocus(false);
@@ -241,7 +413,9 @@ private:
         switch (ev.action) {
         case Action::Move: host->SendMouseMoveEvent(mouse, ev.value != 0); break;
         case Action::Down:
-        case Action::Up: host->SendMouseClickEvent(mouse, MBT_LEFT, ev.action == Action::Up, 1); break;
+        case Action::Up:
+            if (ev.action == Action::Up) clickUntil_=GetTickCount64()+1000;
+            host->SendMouseClickEvent(mouse, MBT_LEFT, ev.action == Action::Up, 1); break;
         case Action::Wheel: host->SendMouseWheelEvent(mouse, 0, ev.value); break;
         case Action::Back: browser_->GoBack(); break;
         case Action::Forward: browser_->GoForward(); break;
@@ -263,6 +437,7 @@ private:
     Page& page_;
     Browser browser_;
     uint64_t preloadUntil_ = 0;
+    uint64_t clickUntil_ = 0;
     uint32_t session_ = 0;
     bool hidden_ = false;
     bool missed_ = false;

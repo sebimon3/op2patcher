@@ -75,6 +75,8 @@ bool Book::load(const std::string& bytes) {
         next.selected = int(id);
         if (next.current()) return false;
         Note n{int(id),o.str("title"),o.str("body"),o.boolean_value("pinned"),o.boolean_value("archived")};
+        // Older notebooks could retain a pin after archiving.
+        if (n.archived) n.pinned = false;
         if (!valid_text(n.title,titleBytes) || !valid_text(n.body,bodyBytes,true) ||
             o.find("tasks")->array.size()>maxTasks) return false;
         for (const auto& t : o.find("tasks")->array) {
