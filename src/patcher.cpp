@@ -1,4 +1,5 @@
 #include "patcher.h"
+#include "game_paths.h"
 #include "quickload_environment.h"
 #include "artifact_decay.h"
 #include "game_module_snapshot.h"
@@ -420,7 +421,7 @@ namespace patcher {
                              const overlay::LaunchOptions* overlayOptions,
                              const thirdperson::Settings* viewSettings,
                              thirdperson::LiveSession* viewLive, float sourceAirAcceleration,
-                             std::string* quickloadStatus) {
+                             std::string* quickloadStatus, const game_paths::SaveFile* startupSave) {
         if (quickloadStatus) quickloadStatus->clear();
         if (childProcess) *childProcess = nullptr;
         if (childPid) *childPid = 0;
@@ -604,8 +605,21 @@ namespace patcher {
         STARTUPINFOA si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
-        std::vector<char> cmdline(exePath.begin(), exePath.end());
-        cmdline.push_back('\0');
+        std::string cmdline = exePath;
+        if (startupSave) {
+            const auto save = game_paths::recheck_save(workingDir, *startupSave);
+            if (save.filename.empty()) {
+                fatalError = save.reason;
+                return false;
+            }
+            // xrCore reads the entire raw line into 512 bytes. Spaces inside
+            // server(...) are literal; quoting the save would change its name.
+            cmdline = "\"" + exePath + "\" -start server(" + save.stem + "/single/alife/load)";
+            if (cmdline.size() >= 512) {
+                fatalError = "The game path and save name are too long for automatic loading.";
+                return false;
+            }
+        }
         const char* cwd = workingDir.empty() ? nullptr : workingDir.c_str();
         const DWORD flags = CREATE_SUSPENDED | (installAtLoad ? DEBUG_ONLY_THIS_PROCESS : 0)
                             | (quickCandidate || loadingCandidate ? CREATE_UNICODE_ENVIRONMENT : 0);

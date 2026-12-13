@@ -114,8 +114,10 @@ namespace style {
         return clicked;
     }
 
-    bool begin_padded_tab_bar(const char* id, float reservedRight, ImGuiTabBarFlags flags) {
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, padded_tab_frame_padding());
+    bool begin_padded_tab_bar(const char* id, float reservedRight, ImGuiTabBarFlags flags, float compactPaddingX) {
+        ImVec2 padding = padded_tab_frame_padding();
+        if (compactPaddingX >= 0.0f) padding.x = compactPaddingX;
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, padding);
         // ImGui draws its tab-bar border from (bottom - 1) to bottom, which
         // leaves the active tab box touching the line. Disable that built-in
         // border and draw our own line a couple of pixels lower instead.

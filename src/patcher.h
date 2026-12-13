@@ -11,6 +11,7 @@ struct LogLine {
 };
 
 namespace crosshair { struct Appearance; struct LaunchOptions; }
+namespace game_paths { struct SaveFile; }
 namespace overlay { struct LaunchOptions; }
 namespace thirdperson { struct Settings; class LiveSession; }
 
@@ -34,5 +35,6 @@ namespace patcher {
         const thirdperson::Settings* viewSettings = nullptr,
         thirdperson::LiveSession* viewLive = nullptr,
         float sourceAirAcceleration = sourcemovement::airAcceleration,
-        std::string* quickloadStatus = nullptr);
+        std::string* quickloadStatus = nullptr,
+        const game_paths::SaveFile* startupSave = nullptr);
 }

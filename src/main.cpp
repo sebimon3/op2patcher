@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <optional>
 #include <sstream>
@@ -44,8 +45,8 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 static const char* WINDOW_TITLE = "OP2.2 Patch Manager";
-static const int WINDOW_W = 800;
-static const int WINDOW_H = 600;
+static const int WINDOW_W = 1280;
+static const int WINDOW_H = 720;
 static const float PATCH_ROW_HEIGHT = 22.0f;
 static const float TOP_SECTION_GAP = 4.0f;
 static const ImVec4 TEXT_MUTED(0.55f, 0.50f, 0.50f, 1.0f);
@@ -488,16 +489,12 @@ static overlay::Result commit_view(const thirdperson::Settings& settings, bool e
     return Result::Ok;
 }
 
-static POINT center_on_primary(int w, int h) {
-    POINT pos{0, 0};
-    HMONITOR mon = MonitorFromPoint(pos, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (GetMonitorInfo(mon, &mi)) {
-        pos.x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
-        pos.y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
-    }
-    return pos;
+static RECT initial_window_bounds(const RECT& work) {
+    const LONG width = std::min<LONG>(WINDOW_W, work.right - work.left);
+    const LONG height = std::min<LONG>(WINDOW_H, work.bottom - work.top);
+    const LONG left = work.left + (work.right - work.left - width) / 2;
+    const LONG top = work.top + (work.bottom - work.top - height) / 2;
+    return {left, top, left + width, top + height};
 }
 
 static bool create_device() {
@@ -1332,7 +1329,7 @@ static size_t launch_patch_count() {
         (viewPatch < g_app.enabled.size() && g_app.enabled[viewPatch]) - inactiveHold;
 }
 
-static void handle_launch_request(const std::vector<std::string>& selected) {
+static void handle_launch_request(const std::vector<std::string>& selected, const game_paths::SaveFile* startupSave) {
     // The Autowalk controller owns the primary child handle even when disabled.
     if (g_autowalk.attached()) {
         set_status("Close the running game before launching again.", true);
@@ -1379,7 +1376,7 @@ static void handle_launch_request(const std::vector<std::string>& selected) {
         &childProcess, &childPid, wantFov, &fovInstalled, &fovWarning,
         unarmedScale, armedProfile, options,
         g_overlayHotkey.keys.empty() ? nullptr : &overlayOptions, &g_viewSettings, &g_viewLive,
-        g_sourceAirAcceleration, &quickloadStatus);
+        g_sourceAirAcceleration, &quickloadStatus, startupSave);
     g_unarmedScaleInstalled = ok ? unarmedScale : 0;
     g_unarmedTextureInstalled = ok && request.texture;
     HANDLE fovProcess = nullptr;
@@ -1630,6 +1627,83 @@ static void render_footer() {
     render_launch_details();
 }
 
+struct LaunchPreview {
+    game_paths::SaveList saves;
+    game_paths::StartupSave save;
+    std::string folder;
+    size_t index = 0;
+    double refreshAt = 0;
+    float wheel = 0;
+    float width = 0;
+    bool pressed = false;
+
+    void update(bool attached) {
+        // Keep the exact destination from mouse-down through release.
+        if (pressed) return;
+        if (attached || !ImGui::GetIO().KeyShift || folder != g_app.workingDir) {
+            *this = {};
+            if (attached || !ImGui::GetIO().KeyShift) return;
+            folder = g_app.workingDir;
+        }
+        // While browsing, freeze the order so a new save cannot move the selection.
+        if (index == 0 && ImGui::GetTime() >= refreshAt) {
+            saves = game_paths::startup_saves(folder);
+            save = saves.preview(0);
+            refreshAt = ImGui::GetTime() + 0.5;
+        }
+    }
+
+    void scroll(float delta) {
+        if (saves.files.size() < 2) return;
+        wheel -= delta;
+        const float steps = std::trunc(wheel);
+        wheel -= steps;
+        if (!steps) return;
+        const size_t next = static_cast<size_t>(std::clamp(double(index) + steps, 0.0, double(saves.files.size() - 1)));
+        if (next == index) return;
+        index = next;
+        save = saves.preview(index);
+    }
+
+    void tooltip() const {
+        if (saves.files.empty()) {
+            if (!save.reason.empty()) ImGui::SetTooltip("%s\nLaunching to the main menu.", save.reason.c_str());
+            else ImGui::SetTooltip("Hold Shift to load the newest save. Scroll here with Shift to browse saves.");
+            return;
+        }
+        const auto& file = saves.files[index];
+        FILETIME utc{DWORD(file.modified), DWORD(file.modified >> 32)}, local{};
+        SYSTEMTIME date{};
+        if (!ImGui::BeginTooltip()) return;
+        ImGui::Text("Save %zu of %zu", index + 1, saves.files.size());
+        if (FileTimeToLocalFileTime(&utc, &local) && FileTimeToSystemTime(&local, &date)) {
+            ImGui::SameLine();
+            ImGui::Text("  %04d-%02d-%02d  %02d:%02d:%02d", date.wYear, date.wMonth, date.wDay,
+                        date.wHour, date.wMinute, date.wSecond);
+        }
+        ImGui::PushTextWrapPos(std::min(640.0f, ImGui::GetIO().DisplaySize.x - 50.0f));
+        ImGui::TextUnformatted(std::filesystem::path(file.name).u8string().c_str());
+        if (!save.reason.empty()) ImGui::TextColored(TEXT_WARNING, "%s\nLaunching to the main menu.", save.reason.c_str());
+        if (saves.files.size() > 1) ImGui::TextColored(TEXT_MUTED, "Scroll down for older saves, up for newer ones.");
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+};
+
+static std::string launch_label(const std::string& filename, float maxWidth) {
+    if (filename.empty()) return "Launch (Main Menu)###launch";
+    std::string text = "Launch (" + filename + ")";
+    if (ImGui::CalcTextSize(text.c_str()).x > maxWidth) {
+        const std::string tail = "..." + filename.substr(filename.size() - 4) + ")";
+        const float space = maxWidth - ImGui::CalcTextSize(tail.c_str()).x;
+        const char* end = nullptr;
+        ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), space, 0, text.c_str(), nullptr, &end);
+        text.resize(end - text.c_str());
+        text += tail;
+    }
+    return text + "###launch";
+}
+
 static void render_ui() {
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
@@ -1637,7 +1711,6 @@ static void render_ui() {
         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
         ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings);
 
-    constexpr float launchWidth = 110.0f;
     constexpr float launchGap = 8.0f;
     const ImVec2 headerOrigin = ImGui::GetCursorScreenPos();
     const float headerWidth = ImGui::GetContentRegionAvail().x;
@@ -1651,25 +1724,45 @@ static void render_ui() {
         {"Others", render_others_tab},
     };
     const ImVec2 pagePadding = ImGui::GetStyle().FramePadding;
-    const bool compact = headerWidth < 640.0f;
-    const float tabArea = headerWidth - launchWidth - launchGap -
-        ImGui::GetStyle().ItemInnerSpacing.x * (IM_ARRAYSIZE(pages) - 1);
+    const bool attached = g_autowalk.attached();
+    static LaunchPreview preview;
+    preview.update(attached);
+    preview.pressed = false;
+    const float tabGaps = ImGui::GetStyle().ItemInnerSpacing.x * (IM_ARRAYSIZE(pages) - 1);
+    constexpr float compactPadding = 2.0f;
+    float minTabs = tabGaps;
+    for (const auto& page : pages) {
+        // ImGui reserves one extra pixel on tabs without a close button.
+        minTabs += ImGui::CalcTextSize(page.label).x + 2.0f * compactPadding + 1.0f;
+    }
+    const float maxWidth = headerWidth - minTabs - launchGap;
+    const auto buttonLabel = launch_label(preview.save.filename, maxWidth - 2.0f * pagePadding.x);
+    const float labelWidth = ImGui::CalcTextSize(buttonLabel.c_str(), nullptr, true).x + 2.0f * pagePadding.x;
+    // Scrolling to a shorter name must not move the button out from under the pointer.
+    preview.width = std::min(maxWidth, std::max(preview.width, labelWidth));
+    const float launchWidth = preview.width;
+    const bool compact = headerWidth - launchWidth < 530.0f;
+    const float tabArea = headerWidth - launchWidth - launchGap - tabGaps;
     // Both padded tab helpers add six horizontal pixels to the frame padding.
     const float tabWidth = std::min(76.0f, tabArea / IM_ARRAYSIZE(pages) - 2.0f * (pagePadding.x + 12.0f));
     bool launchRequested = false;
-    if (compact) ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f, pagePadding.y));
-    if (style::begin_padded_tab_bar("main_tabs", launchWidth + launchGap)) {
+    if (style::begin_padded_tab_bar("main_tabs", launchWidth + launchGap, 0, compact ? compactPadding : -1.0f)) {
         const ImVec2 pageOrigin = ImGui::GetCursorPos();
         ImGui::SetCursorScreenPos(ImVec2(headerOrigin.x + headerWidth - launchWidth, headerOrigin.y));
-        const auto patchCount = launch_patch_count();
-        const auto buttonLabel = "Launch (" + std::to_string(patchCount) + ")###launch";
-        const bool attached = g_autowalk.attached();
         ImGui::BeginDisabled(attached);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(pagePadding.x, ImGui::GetStyle().FramePadding.y));
         launchRequested = style::colored_button(buttonLabel.c_str(), ImVec4(0.30f, 0.12f, 0.12f, 1.0f),
                                                  ImVec2(launchWidth, 0.0f));
+        ImGui::PopStyleVar();
+        preview.pressed = ImGui::IsItemActive();
         ImGui::EndDisabled();
         if (attached && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("Close the running game before launching again.");
+        else if (!attached && !preview.pressed && !launchRequested && ImGui::IsItemHovered()) {
+            const auto& io = ImGui::GetIO();
+            if (io.KeyShift && io.MouseWheel) preview.scroll(io.MouseWheel);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) preview.tooltip();
+        }
         ImGui::SetCursorPos(pageOrigin);
         for (const auto& page : pages) {
             // The compact strip skips the extra horizontal padding but keeps the same tab IDs.
@@ -1688,10 +1781,9 @@ static void render_ui() {
         }
         style::end_padded_tab_bar();
     }
-    if (compact) ImGui::PopStyleVar();
     // Let edited controls commit before using the selected patches and paths.
     if (launchRequested) {
-        handle_launch_request(selected_patch_ids());
+        handle_launch_request(selected_patch_ids(), preview.save.filename.empty() ? nullptr : &preview.saves.files[preview.index]);
         g_app.launchStatus = g_app.status;
         g_app.launchFailed = g_app.statusIsError;
     }
@@ -1986,9 +2078,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR commandLine, int nCmdSh
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     if (!RegisterClassEx(&wc)) return 1;
 
-    POINT pos = center_on_primary(WINDOW_W, WINDOW_H);
+    RECT work{0, 0, WINDOW_W, WINDOW_H};
+    SystemParametersInfo(SPI_GETWORKAREA, 0, &work, 0);
+    const RECT bounds = initial_window_bounds(work);
     g_hwnd = CreateWindowEx(0, wc.lpszClassName, WINDOW_TITLE, WS_OVERLAPPEDWINDOW,
-        pos.x, pos.y, WINDOW_W, WINDOW_H, nullptr, nullptr, hInstance, nullptr);
+        bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+        nullptr, nullptr, hInstance, nullptr);
     if (!g_hwnd) return 1;
 
     int dark = 1;
