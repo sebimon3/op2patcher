@@ -146,6 +146,7 @@ void Panel::draw_patch_states(bool busy, bool movement) {
         {"Confine cursor to game window", "##cursor_clip", CursorClip},
         {"Use Windows keyboard layout", "##windows_layout", WindowsLayout},
         {"Fix zero head bob", "##zero_head_bob", ZeroHeadBob},
+        {"Accelerated quickload (experimental)", "##quickload", Quickload},
         {"Source air strafing", "##source_air_strafing", SourceAirStrafing},
         {"Source bunny hopping", "##source_bunny_hopping", SourceBunnyHopping},
         {"Source hold-to-hop", "##source_hold_to_hop", SourceHoldToHop},
@@ -212,6 +213,17 @@ void Panel::draw_startup_checkbox(bool busy, Patch patch, const char* label) {
     }
 }
 
+void Panel::draw_pda(bool busy) {
+    ImGui::SeparatorText("PDA tabs");
+    draw_startup_checkbox(busy, PdaWiki, "PDA Wiki (experimental)");
+    if (haveView_ && (latest_.availablePatches & PdaWiki))
+        text_wrapped("Preloads Fandom at game launch. Closes after 30 minutes outside Wiki.");
+    draw_startup_checkbox(busy, PdaNotes, "PDA Notes");
+    text_wrapped("Notes and checklists are shared across saves in notes.json beside the launcher.");
+    draw_startup_checkbox(busy, PdaStashes, "PDA Stashes (experimental)");
+    text_wrapped("Search nearby rucksacks and move items between list-mode bags and your pack. Names are saved in stashes.json.");
+}
+
 void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {
     using artifactdecay::Cause;
     using artifactdecay::Region;
@@ -220,14 +232,6 @@ void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {
     ImGui::SeparatorText("Interface");
     draw_startup_checkbox(busy, RoundedCursor, "Fix clipped cursor");
     draw_startup_checkbox(busy, LoadingScreen, "Enhanced loading screen");
-    ImGui::SeparatorText("PDA");
-    draw_startup_checkbox(busy, PdaWiki, "PDA Wiki (experimental)");
-    if (haveView_ && (latest_.availablePatches & PdaWiki))
-        text_wrapped("Preloads Fandom at game launch. Closes after 30 minutes outside Wiki.");
-    draw_startup_checkbox(busy, PdaNotes, "PDA Notes");
-    text_wrapped("Notes and checklists are shared across saves in notes.json beside the launcher.");
-    draw_startup_checkbox(busy, PdaStashes, "PDA Stashes (experimental)");
-    text_wrapped("Preview transfers between nearby rucksacks and your pack. Names are saved in stashes.json.");
 
     ImGui::SeparatorText("Artifact decay");
     draw_startup_checkbox(busy, ArtifactDecay, "Enable artifact decay readout##artifact_decay_master");
@@ -608,6 +612,7 @@ bool Panel::draw(const Status& status, Requests& requests, const artifactdecay::
             draw_tab_page("FOV", footerHeight, [&] { draw_fov(busy); });
             draw_tab_page("View", footerHeight, [&] { cameraActive = draw_view(busy); });
             draw_tab_page("Movement", footerHeight, [&] { airAccelerationActive = draw_movement(busy); });
+            draw_tab_page("PDA", footerHeight, [&] { draw_pda(busy); });
             draw_tab_page("Others", footerHeight, [&] { draw_others(busy, decay); });
             ImGui::EndTabBar();
         }

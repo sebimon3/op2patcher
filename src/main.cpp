@@ -34,6 +34,7 @@
 #include "crosshair_appearance_ui.h"
 #include "head_bob.h"
 #include "loading_screen.h"
+#include "quickload.h"
 #include "source_movement.h"
 #include "source_movement_math.h"
 #include "overlay_session.h"
@@ -212,6 +213,7 @@ static uint32_t overlay_patch(const std::string& id) {
     if (id == headbob::patchId) return overlay::ZeroHeadBob;
     if (id == artifactdecay::patchId) return overlay::ArtifactDecay;
     if (id == loading::patchId) return overlay::LoadingScreen;
+    if (id == quickload::patchId) return overlay::Quickload;
     if (id == "pda_wiki") return overlay::PdaWiki;
     if (id == "pda_notes") return overlay::PdaNotes;
     if (id == "pda_stashes") return overlay::PdaStashes;
@@ -1055,6 +1057,16 @@ static void draw_startup_checkbox(overlay::Patch patch, const char* label) {
                        enabled ? "On" : "Off");
 }
 
+static void render_pda_tab() {
+    ImGui::SeparatorText("PDA tabs");
+    draw_startup_checkbox(overlay::PdaWiki, "PDA Wiki (experimental)");
+    if (wiki_available()) text_disabled_wrapped("Preloads Fandom at game launch. Closes after 30 minutes outside Wiki.");
+    draw_startup_checkbox(overlay::PdaNotes, "PDA Notes");
+    text_disabled_wrapped("Notes and checklists are shared across saves in notes.json beside the launcher.");
+    draw_startup_checkbox(overlay::PdaStashes, "PDA Stashes (experimental)");
+    text_disabled_wrapped("Search nearby rucksacks and move items between list-mode bags and your pack. Names are saved in stashes.json.");
+}
+
 static void render_others_tab() {
     ImGui::Spacing();
     ImGui::SeparatorText("In-game overlay");
@@ -1095,13 +1107,6 @@ static void render_others_tab() {
     text_disabled_wrapped("Show the full rounded edge of the stock cursor in menus and the PDA.");
     draw_startup_checkbox(overlay::LoadingScreen, "Enhanced loading screen");
     text_disabled_wrapped("Keep one picture per load and show each stage, live object counts and a segmented progress bar.");
-    ImGui::SeparatorText("PDA");
-    draw_startup_checkbox(overlay::PdaWiki, "PDA Wiki (experimental)");
-    if (wiki_available()) text_disabled_wrapped("Preloads Fandom at game launch. Closes after 30 minutes outside Wiki.");
-    draw_startup_checkbox(overlay::PdaNotes, "PDA Notes");
-    text_disabled_wrapped("Notes and checklists are shared across saves in notes.json beside the launcher.");
-    draw_startup_checkbox(overlay::PdaStashes, "PDA Stashes (experimental)");
-    text_disabled_wrapped("Preview transfers between nearby rucksacks and your pack. Names are saved in stashes.json.");
 
     ImGui::Spacing();
     ImGui::SeparatorText("Artifact decay");
@@ -1414,6 +1419,7 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
     bool fovInstalled = false;
     bool fovControllerAttached = false;
     std::string quickloadStatus;
+    bool quickloadInstalled = false;
     std::string fovWarning;
     overlay::LaunchOptions overlayOptions{&g_overlay};
     std::copy(g_overlayHotkey.keys.begin(), g_overlayHotkey.keys.end(), overlayOptions.hotkey.begin());
@@ -1431,7 +1437,7 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
         &childProcess, &childPid, wantFov, &fovInstalled, &fovWarning,
         unarmedScale, armedProfile, options,
         g_overlayHotkey.keys.empty() && !wantWiki && !wantNotes && !wantStashes ? nullptr : &overlayOptions, &g_viewSettings, &g_viewLive,
-        g_sourceAirAcceleration, &quickloadStatus, startupSave);
+        g_sourceAirAcceleration, &quickloadStatus, startupSave, &quickloadInstalled);
     g_unarmedScaleInstalled = ok ? unarmedScale : 0;
     g_unarmedTextureInstalled = ok && request.texture;
     HANDLE fovProcess = nullptr;
@@ -1450,6 +1456,7 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
         g_overlayPid = g_overlay.status() ? childPid : 0;
         g_overlayRunningPatches = 0;
         for (const auto& id : active) g_overlayRunningPatches |= overlay_patch(id);
+        if (!quickloadInstalled) g_overlayRunningPatches &= ~overlay::Quickload;
         if (wantNotes && g_overlay.status())
             g_notes.start(exported_texture_path().parent_path(), g_overlay.status()->notebook);
         if (wantStashes && g_overlay.status())
@@ -1781,6 +1788,7 @@ static void render_ui() {
         {"FOV", render_fov_tab},
         {"View", render_view_tab},
         {"Movement", render_movement_tab},
+        {"PDA", render_pda_tab},
         {"Others", render_others_tab},
     };
     const ImVec2 pagePadding = ImGui::GetStyle().FramePadding;
@@ -1801,7 +1809,8 @@ static void render_ui() {
     // Scrolling to a shorter name must not move the button out from under the pointer.
     preview.width = std::min(maxWidth, std::max(preview.width, labelWidth));
     const float launchWidth = preview.width;
-    const bool compact = headerWidth - launchWidth < 530.0f;
+    const bool compact = headerWidth - launchWidth - launchGap <
+        minTabs + 2.0f * IM_ARRAYSIZE(pages) * (pagePadding.x + 12.0f - compactPadding);
     const float tabArea = headerWidth - launchWidth - launchGap - tabGaps;
     // Both padded tab helpers add six horizontal pixels to the frame padding.
     const float tabWidth = std::min(76.0f, tabArea / IM_ARRAYSIZE(pages) - 2.0f * (pagePadding.x + 12.0f));
@@ -1868,7 +1877,8 @@ static overlay::Result set_overlay_patch(uint32_t argument) {
     if (bit != overlay::FocusPause && bit != overlay::CursorClip && bit != overlay::WindowsLayout &&
         bit != overlay::ZeroHeadBob && bit != overlay::SourceAirStrafing && bit != overlay::SourceBunnyHopping &&
         bit != overlay::SourceHoldToHop && bit != overlay::ArtifactDecay && bit != overlay::LoadingScreen &&
-        bit != overlay::PdaWiki && bit != overlay::PdaNotes && bit != overlay::PdaStashes && bit != overlay::RoundedCursor)
+        bit != overlay::PdaWiki && bit != overlay::PdaNotes && bit != overlay::PdaStashes &&
+        bit != overlay::RoundedCursor && bit != overlay::Quickload)
         return Result::Invalid;
     return commit_patch_selection(overlay_patch_index(bit), (argument & 1u) != 0);
 }

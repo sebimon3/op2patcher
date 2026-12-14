@@ -36,5 +36,6 @@ namespace patcher {
         thirdperson::LiveSession* viewLive = nullptr,
         float sourceAirAcceleration = sourcemovement::airAcceleration,
         std::string* quickloadStatus = nullptr,
-        const game_paths::SaveFile* startupSave = nullptr);
+        const game_paths::SaveFile* startupSave = nullptr,
+        bool* quickloadInstalled = nullptr);
 }

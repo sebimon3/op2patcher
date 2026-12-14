@@ -470,7 +470,9 @@ namespace patcher {
                              const overlay::LaunchOptions* overlayOptions,
                              const thirdperson::Settings* viewSettings,
                              thirdperson::LiveSession* viewLive, float sourceAirAcceleration,
-                             std::string* quickloadStatus, const game_paths::SaveFile* startupSave) {
+                             std::string* quickloadStatus, const game_paths::SaveFile* startupSave,
+                             bool* quickloadInstalled) {
+        if (quickloadInstalled) *quickloadInstalled = false;
         if (quickloadStatus) quickloadStatus->clear();
         if (childProcess) *childProcess = nullptr;
         if (childPid) *childPid = 0;
@@ -982,6 +984,7 @@ namespace patcher {
                     "Quickload: native hooks active. Only matching scripts are accelerated. Stock textures (verified R2 unavailable).";
 #endif
                 log_line(log, message);
+                if (quickloadInstalled) *quickloadInstalled = true;
                 if (quickloadStatus) *quickloadStatus = message;
             }
             if (loadingCandidate) log_line(log, "Enhanced loading screen: activity and display hooks verified.");
