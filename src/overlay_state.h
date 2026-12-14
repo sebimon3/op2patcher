@@ -52,6 +52,7 @@ enum Patch : uint32_t {
     PdaWiki = 1024u,
     PdaNotes = 2048u,
     PdaStashes = 4096u,
+    RoundedCursor = 8192u,
 };
 
 struct FovOptions {

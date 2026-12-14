@@ -207,6 +207,7 @@ static std::string read_file(const std::string& path) {
 static uint32_t overlay_patch(const std::string& id) {
     if (id == "focus_pause") return overlay::FocusPause;
     if (id == "cursor_clip") return overlay::CursorClip;
+    if (id == "fix_clipped_cursor") return overlay::RoundedCursor;
     if (id == "windows_keyboard_layout") return overlay::WindowsLayout;
     if (id == headbob::patchId) return overlay::ZeroHeadBob;
     if (id == artifactdecay::patchId) return overlay::ArtifactDecay;
@@ -1089,7 +1090,9 @@ static void render_others_tab() {
     if (!g_overlayWarning.empty()) text_colored_wrapped(TEXT_WARNING, g_overlayWarning.c_str());
 
     ImGui::Spacing();
-    ImGui::SeparatorText("Loading");
+    ImGui::SeparatorText("Interface");
+    draw_startup_checkbox(overlay::RoundedCursor, "Fix clipped cursor");
+    text_disabled_wrapped("Show the full rounded edge of the stock cursor in menus and the PDA.");
     draw_startup_checkbox(overlay::LoadingScreen, "Enhanced loading screen");
     text_disabled_wrapped("Keep one picture per load and show each stage, live object counts and a segmented progress bar.");
     ImGui::SeparatorText("PDA");
@@ -1560,7 +1563,7 @@ static void render_patch_row(size_t index, const std::string& name, const std::s
 }
 
 static bool is_listed_patch(size_t index, size_t viewPatch) {
-    constexpr uint32_t otherTabs = overlay::ArtifactDecay | overlay::LoadingScreen | overlay::PdaWiki |
+    constexpr uint32_t otherTabs = overlay::ArtifactDecay | overlay::LoadingScreen | overlay::RoundedCursor | overlay::PdaWiki |
                                    overlay::PdaNotes | overlay::PdaStashes | sourceMovementPatches;
     return index != viewPatch && !(overlay_patch(g_app.definitions[index].str("id")) & otherTabs);
 }
@@ -1865,7 +1868,7 @@ static overlay::Result set_overlay_patch(uint32_t argument) {
     if (bit != overlay::FocusPause && bit != overlay::CursorClip && bit != overlay::WindowsLayout &&
         bit != overlay::ZeroHeadBob && bit != overlay::SourceAirStrafing && bit != overlay::SourceBunnyHopping &&
         bit != overlay::SourceHoldToHop && bit != overlay::ArtifactDecay && bit != overlay::LoadingScreen &&
-        bit != overlay::PdaWiki && bit != overlay::PdaNotes && bit != overlay::PdaStashes)
+        bit != overlay::PdaWiki && bit != overlay::PdaNotes && bit != overlay::PdaStashes && bit != overlay::RoundedCursor)
         return Result::Invalid;
     return commit_patch_selection(overlay_patch_index(bit), (argument & 1u) != 0);
 }

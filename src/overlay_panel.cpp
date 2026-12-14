@@ -217,7 +217,8 @@ void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {
     using artifactdecay::Region;
     using artifactdecay::State;
 
-    ImGui::SeparatorText("Loading");
+    ImGui::SeparatorText("Interface");
+    draw_startup_checkbox(busy, RoundedCursor, "Fix clipped cursor");
     draw_startup_checkbox(busy, LoadingScreen, "Enhanced loading screen");
     ImGui::SeparatorText("PDA");
     draw_startup_checkbox(busy, PdaWiki, "PDA Wiki (experimental)");

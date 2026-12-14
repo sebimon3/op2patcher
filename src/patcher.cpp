@@ -233,6 +233,55 @@ namespace {
         return ok != FALSE;
     }
 
+    bool stock_cursor(const std::string& root, HeldFile& archive) {
+        WIN32_FIND_DATAA entry{};
+        HANDLE loose = FindFirstFileA((root+"\\gamedata\\textures\\ui\\ui_ani_cursor*").c_str(), &entry);
+        if (loose != INVALID_HANDLE_VALUE) { FindClose(loose); return false; }
+        const auto err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) return false;
+        archive.value = CreateFileA((root+"\\gamedata.db_textures_6").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        // The stock sequence and four active DXT5 frames are contiguous.
+        BYTE data[90 + 4*4224];
+        DWORD got = 0;
+        LARGE_INTEGER offset{};
+        offset.QuadPart = 1103061218;
+        if (archive.value == INVALID_HANDLE_VALUE || !SetFilePointerEx(archive.value,offset,nullptr,FILE_BEGIN) ||
+            !ReadFile(archive.value,data,sizeof data,&got,nullptr) || got != sizeof data) return false;
+        HCRYPTPROV provider = 0;
+        HCRYPTHASH hash = 0;
+        std::vector<uint8_t> digest(32);
+        DWORD length = 32;
+        const bool ok = CryptAcquireContextA(&provider,nullptr,nullptr,PROV_RSA_AES,CRYPT_VERIFYCONTEXT) &&
+            CryptCreateHash(provider,CALG_SHA_256,0,0,&hash) && CryptHashData(hash,data,sizeof data,0) &&
+            CryptGetHashParam(hash,HP_HASHVAL,digest.data(),&length,0);
+        if (hash) CryptDestroyHash(hash);
+        if (provider) CryptReleaseContext(provider,0);
+        return ok && digest == hex_bytes("871d0480443b5535b2668da75cee39887f0a311d60696096a449a2a1763a6888");
+    }
+
+    bool install_cursor_rect(HANDLE process, uint64_t game) {
+        // Only redirect CUICursor's width/height reads, never edit shared floats.
+        // The same rectangle drives UVs and window size, preserving texel density.
+        const auto address = game + 0xb6aa7e;
+        auto code = hex_bytes("488d154b7a0e00ff50280f57c0f30f114424280f57c0f30f1144242c"
+                              "f30f10058a830e00f30f11442430f30f10057c830e00f30f11442434");
+        std::vector<uint8_t> actual(code.size());
+        float sizes[2]{};
+        if (!read_mem(process,game+0xc52e2c,sizes,sizeof sizes) || sizes[0]!=40.f || sizes[1]!=45.f ||
+            !read_mem(process,address,actual.data(),actual.size()) || actual!=code) return false;
+        for (size_t offset : {0xb6aa9e,0xb6aaac}) {
+            auto& byte = code[offset-0xb6aa7e];
+            byte += sizeof(float);
+            if (!write_mem(process,game+offset,&byte,1)) return false;
+        }
+        MEMORY_BASIC_INFORMATION region{};
+        return VirtualQueryEx(process,reinterpret_cast<void*>(address),&region,sizeof region) &&
+               region.Protect==PAGE_EXECUTE_READ &&
+               FlushInstructionCache(process,reinterpret_cast<void*>(address),code.size()) &&
+               read_mem(process,address,actual.data(),actual.size()) && actual==code;
+    }
+
     bool equals(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
         return a == b;
     }
@@ -437,6 +486,12 @@ namespace patcher {
             });
         };
         const bool keyboardCandidate = selected_type("keyboard_layout");
+        const bool roundedCursor = selected_type("fix_clipped_cursor");
+        HeldFile cursorArchive;
+        if (roundedCursor && !stock_cursor(workingDir,cursorArchive)) {
+            fatalError = "Fix clipped cursor: stock cursor assets unavailable or overridden. Disable this option to launch.";
+            return false;
+        }
         const bool thirdPersonCandidate = selected_type("third_person");
         const bool headBobCandidate = selected_type("zero_head_bob");
         const bool loadingCandidate = selected_type(loading::patchId);
@@ -508,11 +563,11 @@ namespace patcher {
         const bool reticleCandidate = loadRenderer || unarmedScaleExponent != 0 || spreadSpeed != 0.0f;
         uint64_t liveAddress = 0, unarmedTextureSlot = 0;
         crosshair::LiveSession liveSession;
-        const int requiredLoadPatchCount = keyboardCandidate + reticleCandidate + thirdPersonCandidate +
+        const int requiredLoadPatchCount = keyboardCandidate + roundedCursor + reticleCandidate + thirdPersonCandidate +
             headBobCandidate + sourceMovementCandidate + loadingCandidate + pdaCandidate;
         const int loadPatchCount = requiredLoadPatchCount + decayCandidate + quickCandidate;
         const std::string loadPatch = loadPatchCount > 1 ? "Game patches" :
-            keyboardCandidate ? "Keyboard layout patch" : thirdPersonCandidate ? "Better third person" :
+            keyboardCandidate ? "Keyboard layout patch" : roundedCursor ? "Fix clipped cursor" : thirdPersonCandidate ? "Better third person" :
             headBobCandidate ? "Fix zero head bob" : sourceMovementCandidate ? "Source movement" :
             decayCandidate ? "Artifact decay" : quickCandidate ? "Quickload" :
             loadingCandidate ? "Enhanced loading screen" : pdaCandidate ? "PDA tabs" : "Crosshair";
@@ -696,7 +751,7 @@ namespace patcher {
                 deferred.push_back(&def);
             } else if (type == "keyboard_layout" || type == "third_person" || type == "zero_head_bob" ||
                        type == quickload::patchId || type == loading::patchId || type == "pda_wiki" || type == "pda_notes" ||
-                       type == "pda_stashes" ||
+                       type == "pda_stashes" || type == "fix_clipped_cursor" ||
                        type == "source_air_strafing" || type == "source_bunny_hopping" ||
                        type == "source_hold_to_hop" || type == artifactdecay::patchId) {
                 // Verified startup patches are installed outside this loop.
@@ -764,6 +819,10 @@ namespace patcher {
                     return false;
                 }
                 reticleGameBase = xrBase;
+                if (roundedCursor && !install_cursor_rect(pi.hProcess,xrBase)) {
+                    error = "Fix clipped cursor: could not verify the native cursor rectangle.";
+                    return false;
+                }
                 if (quickCandidate) {
                     quickRequest.game = xrBase;
                     quickRequest.engine = gameBase;
