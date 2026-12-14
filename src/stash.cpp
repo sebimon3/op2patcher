@@ -1,0 +1,520 @@
+#include "stash.h"
+#include <windows.h>
+#include <atomic>
+#include <charconv>
+#include <cmath>
+#include <set>
+#include <mutex>
+#include <tuple>
+#include <string_view>
+
+namespace stash {
+namespace {
+std::atomic<uint64_t> demand{0}, sampled{0}, opened{0};
+std::shared_ptr<const Snapshot> latest;
+std::string previous;
+std::mutex guard;
+enum class Phase { Idle, Queued, Applying, Checking, Blocked };
+Phase phase = Phase::Idle;
+bool firstCheck = false;
+std::string message, command;
+uint64_t since = 0;
+std::shared_ptr<const Snapshot> basis;
+using Key = std::tuple<int,std::string,int>;
+std::map<Key,int> expected;
+int units = 0;
+using Counts = std::map<Key,int>;
+using Boxes = std::map<Key,std::vector<int>>;
+struct Record : Entry {
+    Counts after;
+    Boxes beforeBoxes, afterBoxes;
+};
+std::vector<std::shared_ptr<Record>> journal;
+std::shared_ptr<Record> pending;
+bool reversing = false;
+
+Boxes boxes(const Snapshot& data, const Counts& keys) {
+    Boxes result;
+    for (auto& row : data.rows) {
+        if (row.bag || data.items.at(row.section).unit==1) continue;
+        Key key{0,row.section,row.condition};
+        if (keys.count(key)) result[key].push_back(row.count);
+    }
+    for (auto& [key,v] : result) std::sort(v.begin(),v.end(),std::greater<int>());
+    return result;
+}
+
+bool matches(const Snapshot& data, Counts counts, const Entry& entry) {
+    for (const auto& [id,identity] : entry.identities)
+        if (!data.positions.count(id) || data.identity(id)!=identity) return false;
+    for (auto& row : data.rows) {
+        auto it = counts.find({row.bag,row.section,row.condition});
+        if (it!=counts.end()) it->second -= row.count;
+    }
+    for (auto& [key,count] : counts) if (count) return false;
+    return true;
+}
+
+void check_result(const std::shared_ptr<const Snapshot>& current, uint64_t now) {
+    std::lock_guard lock(guard);
+    if (phase!=Phase::Checking) return;
+    firstCheck = false;
+    if (current && current->level==basis->level) {
+        auto remaining = expected;
+        for (auto& row : current->rows) {
+            auto it = remaining.find({row.bag,row.section,row.condition});
+            if (it!=remaining.end()) it->second -= row.count;
+        }
+        bool match = true;
+        for (auto& [key,count] : remaining) {
+            auto id = std::get<0>(key);
+            if (count || !current->positions.count(id) ||
+                (id && current->identity(id)!=basis->identity(id))) match = false;
+        }
+        if (match && pending && reversing && boxes(*current,expected)!=pending->beforeBoxes)
+            match = false; // Item callbacks can settle after their aggregate counts.
+        if (match) {
+            phase = Phase::Idle;
+            if (pending && reversing) {
+                journal.pop_back();
+            } else if (pending) {
+                pending->afterBoxes = boxes(*current,expected);
+                journal.push_back(pending);
+                if (journal.size()>50) journal.erase(journal.begin());
+            }
+            message = pending ? (reversing ? "Undone " : "Moved ")+std::to_string(units)+"   /   Verified" : "";
+            pending.reset();
+            basis.reset();
+            return;
+        }
+    }
+    if (now-since>4000) {
+        phase = Phase::Blocked;
+        message = "Counts uncertain. Transfers stopped.";
+    }
+}
+
+std::wstring wide(std::string_view text, unsigned code) {
+    std::wstring out(text.size(),0);
+    out.resize(MultiByteToWideChar(code,0,text.data(),int(text.size()),out.data(),int(out.size())));
+    return out;
+}
+std::string translated(std::string_view text) {
+    auto w = wide(text,1251);
+    std::string out(w.size()*3,0);
+    out.resize(WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),out.data(),int(out.size()),nullptr,nullptr));
+    return out;
+}
+// OR of AND clauses. An incomplete expression must not broaden a bulk selection.
+struct Search {
+    std::vector<std::vector<std::wstring>> clauses;
+    explicit Search(const char* query) {
+        const auto text = wide(query,CP_UTF8);
+        if (text.find_first_not_of(L" \t")==text.npos) return;
+        clauses.emplace_back();
+        for (size_t pos=0;;) {
+            const auto end = text.find_first_of(L"|&",pos);
+            auto term = text.substr(pos,end-pos);
+            const auto first = term.find_first_not_of(L" \t");
+            if (first==term.npos) { clauses = {{}}; return; }
+            clauses.back().push_back(term.substr(first,term.find_last_not_of(L" \t")-first+1));
+            if (end==text.npos) break;
+            if (text[end]=='|') clauses.emplace_back();
+            pos = end+1;
+        }
+    }
+    bool matches(const std::string& name, const std::string& section) const {
+        if (clauses.empty()) return true;
+        const auto label = wide(name,CP_UTF8), key = wide(section,CP_UTF8);
+        auto contains = [](const auto& text, const auto& term) {
+            return FindNLSStringEx(LOCALE_NAME_INVARIANT,FIND_FROMSTART | NORM_IGNORECASE,
+                text.data(),int(text.size()),term.data(),int(term.size()),nullptr,nullptr,nullptr,0)>=0;
+        };
+        for (const auto& clause : clauses)
+            if (!clause.empty() && std::all_of(clause.begin(),clause.end(),[&](const auto& term) {
+                return contains(label,term) || contains(key,term);
+            })) return true;
+        return false;
+    }
+};
+bool identifier(std::string_view text) {
+    return !text.empty() && text.size()<=128 && text.find_first_not_of(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-." )==text.npos;
+}
+bool number(std::string_view text, int& value, int lo, int hi) {
+    const auto end = text.data()+text.size();
+    const auto r = std::from_chars(text.data(),end,value);
+    return r.ec==std::errc{} && r.ptr==end && value>=lo && value<=hi;
+}
+} // namespace
+
+double Point::distance(const Point& p) const {
+    return std::hypot(double(x-p.x),double(y-p.y),double(z-p.z))*.01;
+}
+std::string Snapshot::identity(int id) const {
+    const auto& p = positions.at(id);
+    return level+":"+std::to_string(id)+":"+std::to_string(p.x)+":"+
+           std::to_string(p.y)+":"+std::to_string(p.z);
+}
+
+std::shared_ptr<const Snapshot> decode(const char* bytes, size_t length) {
+    if (!bytes || !length || length>4*1024*1024) return {};
+    std::string_view data(bytes,length);
+    if (data.find('\0')!=data.npos) return {};
+    auto result = std::make_shared<Snapshot>();
+    auto& s = *result;
+    int lines = 0;
+    while (!data.empty()) {
+        auto end = data.find('\n');
+        if (end==data.npos || end>1024 || ++lines>33000) return {};
+        auto line = data.substr(0,end);
+        data.remove_prefix(end+1);
+        std::string_view f[6];
+        size_t n = 0;
+        for (;;) {
+            if (n==6) return {};
+            auto sep = line.find('\t');
+            f[n++] = line.substr(0,sep);
+            if (sep==line.npos) break;
+            line.remove_prefix(sep+1);
+        }
+        int id, cat, unit;
+        if (lines==1) {
+            if (n!=2 || f[0]!="L" || !identifier(f[1])) return {};
+            s.level = f[1];
+        } else if (f[0]=="W" && n==2) {
+            if (s.weightTenths!=-1 || !number(f[1],s.weightTenths,0,10000000)) return {};
+        } else if (f[0]=="P" && n==5) {
+            Point p;
+            if (!number(f[1],id,0,65534) || !number(f[2],p.x,-10000000,10000000) ||
+                !number(f[3],p.y,-10000000,10000000) || !number(f[4],p.z,-10000000,10000000) ||
+                s.positions.size()>256 || !s.positions.emplace(id,p).second) return {};
+        } else if (f[0]=="S" && n==5) {
+            if (!identifier(f[1]) || !number(f[2],cat,1,9) || !number(f[3],unit,1,100000) ||
+                f[4].empty() || !s.items.emplace(std::string(f[1]),Item{translated(f[4]),cat,unit}).second) return {};
+        } else if (f[0]=="M" && n==3) {
+            auto it = s.items.find(std::string(f[1]));
+            if (it==s.items.end() || it->second.grams!=-1 || !number(f[2],it->second.grams,0,100000000)) return {};
+        } else if (f[0]=="G" && n==6) {
+            auto it = s.items.find(std::string(f[1]));
+            if (it==s.items.end()) return {};
+            auto& item = it->second;
+            if (item.width || !number(f[2],item.x,0,162) || !number(f[3],item.y,0,80) ||
+                !number(f[4],item.width,1,163-item.x) || !number(f[5],item.height,1,81-item.y)) return {};
+        } else if (f[0]=="I" && n==6) {
+            Row r;
+            r.section = f[2];
+            const auto it = s.items.find(r.section);
+            if (!number(f[1],r.bag,0,65534) || !s.positions.count(r.bag) ||
+                it==s.items.end() || !number(f[3],cat,1,9) || it->second.category!=cat ||
+                !number(f[4],r.condition,0,100) || !number(f[5],r.count,1,1000000)) return {};
+            s.rows.push_back(std::move(r));
+        } else return {};
+    }
+    if (!s.positions.count(0)) return {};
+    int64_t total = 0;
+    for (auto& r : s.rows) total += r.count;
+    if (total>1000000000) return {};
+    return result;
+}
+
+void request(uint64_t now) {
+    if (!now) {
+        std::lock_guard lock(guard);
+        if (phase==Phase::Queued || phase==Phase::Idle) {
+            phase = Phase::Idle;
+            pending.reset();
+            basis.reset();
+            message.clear();
+        }
+    }
+    if (!demand.load()) opened.store(now);
+    demand.store(now);
+}
+bool due(uint64_t now) {
+    auto last = sampled.load(), asked = demand.load();
+    std::lock_guard lock(guard);
+    return asked && now>=asked && now-asked<500 && (last<=opened.load() || now-last>=1000 ||
+        phase==Phase::Queued || (phase==Phase::Checking && (firstCheck || now-last>=150)));
+}
+void publish(const char* bytes, size_t length, uint64_t now) {
+    // One writer, on the actor thread. Never publish partial inventories.
+    if (!bytes || length>4*1024*1024) length = 0;
+    if (!length || std::string_view(bytes,length)!=previous) {
+        auto snapshot = decode(bytes,length);
+        previous.assign(snapshot ? bytes : "",snapshot ? length : 0);
+        std::atomic_store(&latest,std::move(snapshot));
+    }
+    sampled.store(now);
+    check_result(std::atomic_load(&latest),now);
+}
+std::shared_ptr<const Snapshot> read(uint64_t now) {
+    auto last = sampled.load();
+    if (!demand.load() || !last || last<=opened.load() || now<last || now-last>2500) return {};
+    return std::atomic_load(&latest);
+}
+
+View filter(const Snapshot& s, int radius, int bag, const Filter& left, const Filter& right) {
+    View v;
+    std::set<std::string> carried;
+    for (auto& r : s.rows) if (!r.bag) carried.insert(r.section);
+    for (auto& [id,p] : s.positions) if (id && s.distance(id)<=radius) v.bags.push_back(id);
+    auto collect = [&](const Filter& f, bool stored, std::vector<Group>& out) {
+        const Search query(f.query);
+        std::map<std::string,Group> groups;
+        for (auto& r : s.rows) {
+            if (bool(r.bag)!=stored || !f.accepts(r.condition) ||
+                (stored && ((bag && bag!=r.bag) || s.distance(r.bag)>radius ||
+                            (f.carried && !carried.count(r.section))))) continue;
+            const auto& item = s.items.at(r.section);
+            if (f.category && item.category!=f.category) continue;
+            auto& g = groups[r.section];
+            g.total += r.count;
+            g.low = std::min(g.low,r.condition);
+            g.high = std::max(g.high,r.condition);
+            g.lots.push_back({r.bag,r.condition,r.count});
+        }
+        for (auto& [section,g] : groups) {
+            g.section = section;
+            std::map<int,int> counts;
+            std::map<std::pair<int,int>,int> combined;
+            for (auto lot : g.lots) {
+                counts[lot.bag] += lot.count;
+                combined[{lot.condition,lot.bag}] += lot.count;
+            }
+            g.lots.clear();
+            for (const auto& [key,count] : combined) g.lots.push_back({key.second,key.first,count});
+            g.ranked.assign(counts.begin(),counts.end());
+            std::stable_sort(g.ranked.begin(),g.ranked.end(),[&](auto a,auto b) {
+                return a.second!=b.second ? a.second>b.second : s.distance(a.first)<s.distance(b.first);
+            });
+            // Text search only changes what is displayed in this pane.
+            // Keep the opposite pane's totals and automatic routes consistent.
+            if (stored) {
+                v.storedTotals[section] = g.total;
+                v.destinations[section] = g.ranked.front().first;
+            }
+            if (!query.matches(s.items.at(section).name,section)) continue;
+            std::stable_sort(g.lots.begin(),g.lots.end(),[&](auto a,auto b) {
+                return f.descending ? a.condition>b.condition : a.condition<b.condition;
+            });
+            out.push_back(std::move(g));
+        }
+        std::stable_sort(out.begin(),out.end(),[&](auto& a,auto& b) {
+            return s.items.at(a.section).name<s.items.at(b.section).name;
+        });
+    };
+    collect(left,false,v.carried);
+    collect(right,true,v.stored);
+    for (auto& row : s.rows) if (!row.bag) v.carriedTotals[row.section] += row.count;
+    return v;
+}
+Route route(const Snapshot& s, const View& view, const std::string& section, bool take, int quantity,
+            int bag, int source, int condition) {
+    Route plan;
+    if (quantity<=0 || (bag && std::find(view.bags.begin(),view.bags.end(),bag)==view.bags.end())) return plan;
+    const auto& groups = take ? view.stored : view.carried;
+    auto group = std::find_if(groups.begin(),groups.end(),[&](auto& g){return g.section==section;});
+    if (group==groups.end()) return plan;
+    std::map<int,int> available;
+    for (auto lot : group->lots)
+        if ((source<0 || lot.bag==source) && (condition<0 || lot.condition==condition))
+            available[lot.bag] += lot.count;
+    if (!take) {
+        if (!bag) {
+            auto dest = view.destinations.find(section);
+            if (dest!=view.destinations.end()) bag = dest->second;
+        }
+        if (bag && available[0]) {
+            plan.total = std::min(quantity,available[0]);
+            plan.steps.emplace_back(bag,plan.total);
+        }
+        return plan;
+    }
+    std::vector<std::pair<int,int>> order(available.begin(),available.end());
+    std::stable_sort(order.begin(),order.end(),[&](auto a,auto b) {
+        return a.second!=b.second ? a.second>b.second : s.distance(a.first)<s.distance(b.first);
+    });
+    for (auto [id,count] : order) {
+        if (bag && id!=bag) continue;
+        const auto move = std::min(count,quantity-plan.total);
+        plan.steps.emplace_back(id,move);
+        plan.total += move;
+        if (quantity==plan.total) break;
+    }
+    return plan;
+}
+Order moves(const Group& group, const Route& plan, bool take, int condition) {
+    Order order;
+    for (auto [bag,left] : plan.steps) {
+        for (auto lot : group.lots) {
+            if (lot.bag!=(take ? bag : 0) || (condition>=0 && condition!=lot.condition)) continue;
+            int n = std::min(left,lot.count);
+            order.push_back({group.section,bag,lot.condition,n,take});
+            if (!(left-=n)) break;
+        }
+        if (left) return {};
+    }
+    return order;
+}
+
+static bool queue(const std::shared_ptr<const Snapshot>& data, const Order& order, int radius,
+                  uint64_t now, std::shared_ptr<Record> undoing = {}) {
+    if (phase!=Phase::Idle) return false;
+    message = "Inventory changed or invalid amount";
+    if (!data || data!=read(now) || order.empty() || radius<5 || radius>150) return false;
+    expected.clear();
+    command = std::to_string(radius)+"\n";
+    const int destination = order.front().destination;
+    if (destination) {
+        if (!order.front().take || !data->positions.count(destination) ||
+            data->distance(destination)>radius || order.size()>256) {
+            message = "Check destination and move at most 256 lots";
+            return false;
+        }
+        command += (undoing ? "back " : "to ")+std::to_string(destination)+"\n";
+    }
+    units = 0;
+    for (auto& m : order) {
+        if (!m.bag || m.bag==destination || m.destination!=destination ||
+            !data->positions.count(m.bag) || data->distance(m.bag)>radius ||
+            !data->items.count(m.section) || !identifier(m.section) || m.count<=0 ||
+            m.count>1000000-units || m.take!=order.front().take) return false;
+        units += m.count;
+        int delta = (m.take && !(destination && undoing)) ? m.count : -m.count;
+        expected[{destination,m.section,m.condition}] += delta;
+        if (destination) expected.try_emplace({0,m.section,m.condition},0);
+        expected[{m.bag,m.section,m.condition}] -= delta;
+        command += std::to_string(m.bag)+" "+m.section+" "+std::to_string(m.condition)+" "+
+                   std::to_string(destination ? m.count : delta)+"\n";
+    }
+    for (auto& row : data->rows) {
+        auto it = expected.find({row.bag,row.section,row.condition});
+        if (it!=expected.end()) it->second += row.count;
+    }
+    for (auto& [key,count] : expected) if (count<0 || count>1000000) return false;
+    reversing = bool(undoing);
+    if (undoing) {
+        // Specify whole box sizes, including partial boxes. Totals alone
+        // cannot distinguish two half boxes from a single full one.
+        if (!destination) {
+            std::string sizes;
+            auto old = undoing->beforeBoxes, current = undoing->afterBoxes;
+            for (auto& m : order) {
+                if (data->items.at(m.section).unit==1) continue;
+                Key key{0,m.section,m.condition};
+                auto& from = m.take ? old[key] : current[key];
+                auto& keep = m.take ? current[key] : old[key];
+                for (int n : keep) {
+                    auto it = std::find(from.begin(),from.end(),n);
+                    if (it==from.end()) return false;
+                    from.erase(it);
+                }
+                keep.clear();
+                int left = m.count;
+                while (left>0) {
+                    auto it = std::find_if(from.begin(),from.end(),[&](int n){return n<=left;});
+                    if (it==from.end()) { message = "Cannot restore whole boxes"; return false; }
+                    sizes += std::to_string(*it)+",";
+                    left -= *it;
+                    from.erase(it);
+                }
+            }
+            if (!sizes.empty()) command += "boxes "+sizes+"\n";
+        }
+        pending = undoing;
+    } else {
+        pending = std::make_shared<Record>();
+        pending->order = order;
+        pending->after = expected;
+        pending->beforeBoxes = boxes(*data,expected);
+        for (auto& m : order) {
+            pending->names.emplace(m.section,data->items.at(m.section).name);
+            pending->identities.emplace(m.bag,data->identity(m.bag));
+        }
+        if (destination) pending->identities.emplace(destination,data->identity(destination));
+    }
+    basis = data;
+    since = now;
+    phase = Phase::Queued;
+    message = "Checking transfer...";
+    return true;
+}
+
+bool submit(const std::shared_ptr<const Snapshot>& data, const Order& order, int radius, uint64_t now) {
+    std::lock_guard lock(guard);
+    return queue(data,order,radius,now);
+}
+
+History history() {
+    std::lock_guard lock(guard);
+    return {journal.rbegin(),journal.rend()};
+}
+
+void end_visit() {
+    std::lock_guard lock(guard);
+    journal.clear();
+    pending.reset(); // Late readback must never repopulate the next visit.
+    if (phase==Phase::Queued) {
+        phase = Phase::Idle;
+        basis.reset();
+    }
+}
+
+bool undo(const std::shared_ptr<const Snapshot>& data, const std::shared_ptr<const Entry>& entry,
+          int radius, uint64_t now) {
+    std::lock_guard lock(guard);
+    if (phase!=Phase::Idle || journal.empty() || journal.back()!=entry || !data) return false;
+    auto last = journal.back();
+    if (!matches(*data,last->after,*last) || boxes(*data,last->after)!=last->afterBoxes) {
+        message = "Cannot undo: items or bags changed";
+        return false;
+    }
+    auto order = last->order;
+    for (auto& m : order) {
+        if (data->distance(m.bag)>radius || (m.destination && data->distance(m.destination)>radius)) {
+            message = "Cannot undo: bag outside radius";
+            return false;
+        }
+        if (!m.destination) m.take = !m.take;
+    }
+    return queue(data,order,radius,now,last);
+}
+
+std::string claim(uint64_t now) {
+    std::lock_guard lock(guard);
+    if (phase!=Phase::Queued) return {};
+    if (now<since || now-since>750 || read(now)!=basis) {
+        phase = Phase::Idle;
+        pending.reset();
+        basis.reset();
+        message = "Request expired. Try again.";
+        return {};
+    }
+    phase = Phase::Applying;
+    return std::move(command);
+}
+
+void completed(const std::string& result, uint64_t now) {
+    std::lock_guard lock(guard);
+    if (phase!=Phase::Applying) return;
+    since = now;
+    if (result=="ok") {
+        phase = Phase::Checking;
+        firstCheck = true; // Read back on the next actor update; throttle only retries.
+        message = "Verifying inventory...";
+    } else if (result.compare(0,3,"no:")==0) {
+        phase = Phase::Idle;
+        pending.reset();
+        basis.reset();
+        message = result.substr(3);
+    } else {
+        phase = Phase::Blocked;
+        message = "Transfer error. Check both inventories.";
+    }
+}
+std::string status() {
+    std::lock_guard lock(guard);
+    return message;
+}
+} // namespace stash

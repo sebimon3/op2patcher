@@ -44,7 +44,7 @@ static bool field(const JsonValue& o, const char* key, JsonValue::Type type) {
     return v && v->type == type;
 }
 
-bool Book::load(const std::string& bytes) {
+static bool bounded_json(const std::string& bytes) {
     if (bytes.empty() || bytes.size() > capacity) return false;
     // The parser is recursive. The schema goes no deeper than a task object.
     bool quoted = false, escaped = false;
@@ -57,6 +57,38 @@ bool Book::load(const std::string& bytes) {
         else if (!quoted && (c == '[' || c == '{') && ++depth > 5) return false;
         else if (!quoted && (c == ']' || c == '}') && --depth < 0) return false;
     }
+    return !quoted && !depth;
+}
+
+std::string StashNames::encode() const {
+    std::string s = "{\n  \"version\": 1,\n  \"rucksacks\": {";
+    bool first = true;
+    for (const auto& [key,label] : labels) {
+        if (!first) s += ',';
+        first = false;
+        s += "\n    " + json_quote(key) + ": " + json_quote(label);
+    }
+    return s + "\n  }\n}\n";
+}
+
+bool StashNames::load(const std::string& bytes) {
+    JsonValue root;
+    std::string error;
+    if (!bounded_json(bytes) || !json_parse(bytes,root,error) || root.object.size()!=2 ||
+        !field(root,"version",JsonValue::Number) || root.find("version")->number!=1 ||
+        !field(root,"rucksacks",JsonValue::Object)) return false;
+    StashNames next;
+    for (auto& [key,value] : root.find("rucksacks")->object) {
+        if (key.empty() || !valid_text(key,192) || value.type!=JsonValue::String ||
+            value.text.empty() || !valid_text(value.text,96) ||
+            !next.labels.emplace(key,value.text).second) return false;
+    }
+    labels.swap(next.labels);
+    return true;
+}
+
+bool Book::load(const std::string& bytes) {
+    if (!bounded_json(bytes)) return false;
     JsonValue root;
     std::string error;
     if (!json_parse(bytes,root,error) || root.object.size()!=3 || !field(root,"version",JsonValue::Number) ||

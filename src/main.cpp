@@ -102,8 +102,12 @@ static wiki::Host g_wiki;
 static DWORD g_overlayPid = 0;
 static uint32_t g_overlayRunningPatches = 0;
 static notes::Store g_notes;
+static notes::Store g_stashNames;
 
 static void finish_notes() {
+    if ((g_overlayRunningPatches & overlay::PdaStashes) && g_overlay.status() &&
+        !g_stashNames.tick(g_overlay.status()->stashNames,g_overlay.requests()->stashNames,GetTickCount64(),true))
+        g_app.log.push_back({"Could not save PDA stash names. Check stashes.json and its backup.",true});
     if ((g_overlayRunningPatches & overlay::PdaNotes) && g_overlay.status() &&
         !g_notes.tick(g_overlay.status()->notebook,g_overlay.requests()->notebook,GetTickCount64(),true))
         g_app.log.push_back({"Could not save PDA edits. Check notes.json and its backup.",true});
@@ -209,6 +213,7 @@ static uint32_t overlay_patch(const std::string& id) {
     if (id == loading::patchId) return overlay::LoadingScreen;
     if (id == "pda_wiki") return overlay::PdaWiki;
     if (id == "pda_notes") return overlay::PdaNotes;
+    if (id == "pda_stashes") return overlay::PdaStashes;
     if (id == sourcemovement::patchId) return overlay::SourceAirStrafing;
     if (id == sourcemovement::hopPatchId) return overlay::SourceBunnyHopping;
     if (id == sourcemovement::holdPatchId) return overlay::SourceHoldToHop;
@@ -1092,6 +1097,8 @@ static void render_others_tab() {
     if (wiki_available()) text_disabled_wrapped("Preloads Fandom at game launch. Closes after 30 minutes outside Wiki.");
     draw_startup_checkbox(overlay::PdaNotes, "PDA Notes");
     text_disabled_wrapped("Notes and checklists are shared across saves in notes.json beside the launcher.");
+    draw_startup_checkbox(overlay::PdaStashes, "PDA Stashes (experimental)");
+    text_disabled_wrapped("Preview transfers between nearby rucksacks and your pack. Names are saved in stashes.json.");
 
     ImGui::Spacing();
     ImGui::SeparatorText("Artifact decay");
@@ -1410,6 +1417,7 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
     auto active = selected;
     bool wantWiki = std::find(active.begin(), active.end(), "pda_wiki") != active.end();
     const bool wantNotes = std::find(active.begin(), active.end(), "pda_notes") != active.end();
+    const bool wantStashes = std::find(active.begin(), active.end(), "pda_stashes") != active.end();
     if (wantWiki && !wiki_available(true)) {
         active.erase(std::remove(active.begin(), active.end(), "pda_wiki"), active.end());
         g_app.log.push_back({"PDA Wiki unavailable: browser package missing.", true});
@@ -1419,7 +1427,7 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
         g_app.definitions, g_app.log, fatal,
         &childProcess, &childPid, wantFov, &fovInstalled, &fovWarning,
         unarmedScale, armedProfile, options,
-        g_overlayHotkey.keys.empty() && !wantWiki && !wantNotes ? nullptr : &overlayOptions, &g_viewSettings, &g_viewLive,
+        g_overlayHotkey.keys.empty() && !wantWiki && !wantNotes && !wantStashes ? nullptr : &overlayOptions, &g_viewSettings, &g_viewLive,
         g_sourceAirAcceleration, &quickloadStatus, startupSave);
     g_unarmedScaleInstalled = ok ? unarmedScale : 0;
     g_unarmedTextureInstalled = ok && request.texture;
@@ -1441,6 +1449,8 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
         for (const auto& id : active) g_overlayRunningPatches |= overlay_patch(id);
         if (wantNotes && g_overlay.status())
             g_notes.start(exported_texture_path().parent_path(), g_overlay.status()->notebook);
+        if (wantStashes && g_overlay.status())
+            g_stashNames.start(exported_texture_path().parent_path(), g_overlay.status()->stashNames, true);
         if (!(g_overlayRunningPatches & overlay::SourceBunnyHopping))
             g_overlayRunningPatches &= ~overlay::SourceHoldToHop;
         childProcess = nullptr; // primary handle ownership transferred
@@ -1551,7 +1561,7 @@ static void render_patch_row(size_t index, const std::string& name, const std::s
 
 static bool is_listed_patch(size_t index, size_t viewPatch) {
     constexpr uint32_t otherTabs = overlay::ArtifactDecay | overlay::LoadingScreen | overlay::PdaWiki |
-                                   overlay::PdaNotes | sourceMovementPatches;
+                                   overlay::PdaNotes | overlay::PdaStashes | sourceMovementPatches;
     return index != viewPatch && !(overlay_patch(g_app.definitions[index].str("id")) & otherTabs);
 }
 
@@ -1855,7 +1865,7 @@ static overlay::Result set_overlay_patch(uint32_t argument) {
     if (bit != overlay::FocusPause && bit != overlay::CursorClip && bit != overlay::WindowsLayout &&
         bit != overlay::ZeroHeadBob && bit != overlay::SourceAirStrafing && bit != overlay::SourceBunnyHopping &&
         bit != overlay::SourceHoldToHop && bit != overlay::ArtifactDecay && bit != overlay::LoadingScreen &&
-        bit != overlay::PdaWiki && bit != overlay::PdaNotes)
+        bit != overlay::PdaWiki && bit != overlay::PdaNotes && bit != overlay::PdaStashes)
         return Result::Invalid;
     return commit_patch_selection(overlay_patch_index(bit), (argument & 1u) != 0);
 }
@@ -2017,6 +2027,8 @@ static void service_overlay(bool interactive) {
     const bool accepting = interactive && !g_autowalk.walking();
     if (g_overlayRunningPatches & overlay::PdaNotes)
         g_notes.tick(status->notebook,requests->notebook,GetTickCount64());
+    if (g_overlayRunningPatches & overlay::PdaStashes)
+        g_stashNames.tick(status->stashNames,requests->stashNames,GetTickCount64());
     if (g_overlayRunningPatches & overlay::PdaWiki) {
         const auto offer = g_wiki.tick(interactive && overlay::fresh(GetTickCount64(),
             requests->wikiFrame.load(std::memory_order_acquire), overlay::inputTimeout));

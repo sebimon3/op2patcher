@@ -64,11 +64,14 @@ bool Graphics::init(IDirect3DDevice9& device) {
     return true;
 }
 
-void Graphics::prepare_frame(const Frame& frame, uint64_t now) {
+void Graphics::prepare_frame(const Frame& frame) {
     auto& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(static_cast<float>(frame.width), static_cast<float>(frame.height));
-    io.DeltaTime = lastFrame_ && now > lastFrame_
-        ? std::min(static_cast<float>(now - lastFrame_) / 1000.0f, 0.1f) : 1.0f / 60.0f;
+    // Multiple frames may share a GetTickCount64 tick. Never charge each
+    // of them a full 60 Hz frame of key repeat or double-click time.
+    const auto now = std::chrono::steady_clock::now();
+    io.DeltaTime = lastFrame_ == decltype(lastFrame_){} ? 1.0f/60.0f :
+        std::clamp(std::chrono::duration<float>(now-lastFrame_).count(), .000001f, .1f);
     lastFrame_ = now;
     ImGui_ImplDX9_NewFrame();
 }
@@ -77,7 +80,7 @@ bool Graphics::draw(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
                     const Status& status, Requests& requests, const artifactdecay::Sample& decay) {
     if (!init(device)) return false;
     ContextScope scope(context_);
-    prepare_frame(frame, now);
+    prepare_frame(frame);
     auto& io = ImGui::GetIO();
     io.MouseDrawCursor = true;
     if (!active_) {
@@ -98,7 +101,7 @@ bool Graphics::draw_wiki(IDirect3DDevice9& device, const Frame& frame, uint64_t 
                          wiki::Panel& reader, const wiki::Offer& offer) {
     if (!init(device)) return false;
     ContextScope scope(context_);
-    prepare_frame(frame, now);
+    prepare_frame(frame);
     ImGui::GetIO().MouseDrawCursor = false;
     ImGui::NewFrame();
     reader.display(device, float(frame.width), float(frame.height), offer);
@@ -108,17 +111,19 @@ bool Graphics::draw_wiki(IDirect3DDevice9& device, const Frame& frame, uint64_t 
 }
 
 bool Graphics::draw_notes(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
-                          const wiki::Cursor& cursor, const Status& status, Requests& requests) {
+                          const wiki::Cursor& cursor, const Status& status, Requests& requests, bool showStashes) {
     if (!init(device)) return false;
     ContextScope scope(context_);
     editing_ = true;
     notebook.prepare(now);
-    prepare_frame(frame, now);
+    prepare_frame(frame);
     auto& io = ImGui::GetIO();
     io.MouseDrawCursor = false;
     io.AddMousePosEvent(cursor.x*frame.width/1024, cursor.y*frame.height/768);
     ImGui::NewFrame();
-    const bool keep = notebook.draw(status.notebook, requests.notebook);
+    if (showStashes) stashes.icons.upload(device);
+    const bool keep = showStashes ? stashes.draw(now,notebook.face,notebook.heading,status.stashNames,requests.stashNames)
+                                  : notebook.draw(status.notebook, requests.notebook);
     ImGui::Render();
     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
     return keep;
@@ -128,12 +133,31 @@ void Graphics::notes_key(unsigned scan, bool down, HKL layout, uint64_t now) {
     if (!editing_) return;
     ContextScope scope(context_);
     notebook.key(scan,down,layout,now);
+    if (scan==0x38) stashes.alt(down); // Left Alt only; right Alt types AltGr characters.
 }
 
 void Graphics::notes_layout() {
     if (!editing_) return;
+    stashes.cancel_drag();
+    stashes.alt(false);
     ContextScope scope(context_);
     notebook.reset_keys();
+}
+
+void Graphics::cancel_editor_mouse() {
+    if (!editing_) return;
+    stashes.cancel_drag();
+    ContextScope scope(context_);
+    // A synthetic release over a button could commit a click. Cancel
+    // mouse ownership and queued mouse events, preserving keyboard input.
+    auto& queue = context_->InputEventsQueue;
+    int kept = 0;
+    for (int i = 0; i < queue.Size; ++i)
+        if (queue[i].Source != ImGuiInputSource_Mouse) queue[kept++] = queue[i];
+    queue.resize(kept);
+    if (context_->ActiveIdSource == ImGuiInputSource_Mouse &&
+        context_->ActiveId != context_->InputTextState.ID) ImGui::ClearActiveID();
+    ImGui::GetIO().ClearInputMouse();
 }
 
 void Graphics::notes_mouse(float x, float y, unsigned offset, LONG data) {
@@ -141,7 +165,7 @@ void Graphics::notes_mouse(float x, float y, unsigned offset, LONG data) {
     ContextScope scope(context_);
     auto& io = ImGui::GetIO();
     io.AddMousePosEvent(x,y);
-    if (offset==8) io.AddMouseWheelEvent(0,float(data)/WHEEL_DELTA);
+    if (offset==8 && !stashes.wheel(data)) io.AddMouseWheelEvent(0,float(data)/WHEEL_DELTA);
     if (offset==12) io.AddMouseButtonEvent(0,(data & 128)!=0);
 }
 
@@ -150,7 +174,7 @@ void Graphics::draw_decay_hud(IDirect3DDevice9& device, const Frame& frame, uint
     if (!hud) return;
     if (!init(device)) return;
     ContextScope scope(context_);
-    prepare_frame(frame, now);
+    prepare_frame(frame);
     ImGui::GetIO().MouseDrawCursor = false;
     ImGui::NewFrame();
 
@@ -215,6 +239,7 @@ void Graphics::close() {
     if (!active_ && !editing_) return;
     ContextScope scope(context_);
     if (editing_) {
+        stashes.close();
         notebook.reset_keys();
         ImGui::ClearActiveID();
         editing_ = false;
@@ -223,7 +248,7 @@ void Graphics::close() {
     ImGui::GetIO().ClearInputKeys();
     ImGui::GetIO().ClearInputMouse();
     active_ = false;
-    lastFrame_ = 0;
+    lastFrame_ = {};
 }
 
 void Graphics::invalidate_before_reset(IDirect3DDevice9& device) {

@@ -150,6 +150,8 @@ bool host_alive(uint64_t now) {
 // Only the render thread that just drew the native PDA can expose the tab.
 // Never keep a pointer to a game window or cursor past the native call.
 thread_local wiki::Cursor pdaDraw{};
+// A native tab or lost focus can hide our reader while the PDA still draws.
+thread_local bool pdaPresent = false, inPda = false;
 thread_local bool wikiDrawn = false;
 uint64_t wikiGame = 0;
 uint64_t wikiEngine = 0;
@@ -157,22 +159,25 @@ bool same_focused_window();
 void close_input();
 
 void render_pda(void* window, void(*children)(void*), wiki::Pda& pda) {
+    pdaPresent = true;
     pdaDraw = {};
     wikiDrawn = false;
     if (!ready.load(std::memory_order_acquire)) return children(window);
-    bool active = false, eligible = false, editing = false;
+    bool active = false, eligible = false, editing = false, stashes = false;
     int selection = -1;
     wiki::Cursor previous{};
     {
         CallbackLock lock;
         const auto now = GetTickCount64();
         active = runtime.reader.active;
-        editing = runtime.reader.showingNotes;
+        editing = runtime.reader.editing();
+        stashes = runtime.reader.showingStashes;
         View view{};
         uint32_t ticket = 0;
         // A concurrent settings publication must not hide a running tab.
         if (runtime.status->view.read(view,ticket))
-            runtime.pdaTabs = view.runningPatches & (PdaNotes | PdaWiki);
+            runtime.pdaTabs = view.runningPatches & (PdaNotes | PdaWiki | PdaStashes);
+        pda.showStashes = (runtime.pdaTabs & PdaStashes)!=0;
         pda.showNotes = (runtime.pdaTabs & PdaNotes)!=0;
         pda.showWiki = (runtime.pdaTabs & PdaWiki)!=0;
         eligible = !runtime.disabled && runtime.frameThread == GetCurrentThreadId() &&
@@ -187,15 +192,16 @@ void render_pda(void* window, void(*children)(void*), wiki::Pda& pda) {
     }
     // No engine callbacks under callbackLock. A selection can only be used
     // on the next verified draw, before any child iterators are live.
-    if (!eligible || !pda.inspect(static_cast<BYTE*>(window)) || !pda.locate(active || selection >= 0))
+    if (!eligible || !pda.inspect(static_cast<BYTE*>(window)) || (active && stashes && !pda.showStashes) ||
+        !pda.locate(active || selection >= 0))
         return children(window);
     if (selection >= 0) {
         if (pda.accepts(previous,selection)) pda.select(selection);
         // A tab change may replace the active child. Revalidate before drawing.
         if (!pda.inspect(static_cast<BYTE*>(window)) || !pda.locate(false)) return children(window);
     }
-    pda.draw(window,children,active,editing);
-    if (active && editing && pda.showNotes && !runtime.graphics.notebook.heading) {
+    pda.draw(window,children,active,editing,stashes);
+    if (active && editing && !runtime.graphics.notebook.heading) {
         auto* device = wiki::Pda::get<IDirect3DDevice9*>(reinterpret_cast<BYTE*>(wikiEngine),0x14b900);
         try {
             if (device) runtime.graphics.notebook.font.capture(*device,pda.font);
@@ -276,8 +282,9 @@ void draw_before_cursor(BYTE* widget) noexcept {
                 if (device && runtime.graphics.inspect(*device,frame) && frame.window == runtime.frame.window &&
                     frame.width == runtime.frame.width && frame.height == runtime.frame.height) {
                     runtime.reader.cursor = pdaDraw;
-                    if (runtime.reader.showingNotes) {
-                        wikiDrawn = runtime.graphics.draw_notes(*device,frame,now,pdaDraw,*runtime.status,*runtime.requests);
+                    if (runtime.reader.editing()) {
+                        wikiDrawn = runtime.graphics.draw_notes(*device,frame,now,pdaDraw,*runtime.status,*runtime.requests,
+                                                               runtime.reader.showingStashes);
                     } else {
                         wiki::Offer offer{};
                         uint32_t ticket = 0;
@@ -300,6 +307,9 @@ HRESULT WINAPI end_scene(IDirect3DDevice9* device) noexcept {
         const auto now = GetTickCount64();
         const auto thread = GetCurrentThreadId();
         const auto pda = pdaDraw;
+        if (inPda && !pdaPresent) stash::end_visit();
+        inPda = pdaPresent;
+        pdaPresent = false;
         const bool drawn = wikiDrawn;
         pdaDraw = {};
         wikiDrawn = false;
@@ -335,7 +345,7 @@ HRESULT WINAPI end_scene(IDirect3DDevice9* device) noexcept {
                     else {
                         runtime.reader.cursor = pda;
                         runtime.requests->interactiveFrame.store(now, std::memory_order_release);
-                        runtime.requests->wikiFrame.store(runtime.reader.showingNotes ? 0 : now, std::memory_order_release);
+                        runtime.requests->wikiFrame.store(runtime.reader.editing() ? 0 : now, std::memory_order_release);
                     }
                 } else if (input_open()) {
                     runtime.requests->interactiveFrame.store(now, std::memory_order_release);
@@ -446,7 +456,7 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
         if (!runtime.keyboardLayoutReady || layout != runtime.keyboardLayout) {
             runtime.keyboardLayout = layout;
             runtime.keyboardLayoutReady = true;
-            const bool editing = runtime.reader.showingNotes;
+            const bool editing = runtime.reader.editing();
             runtime.input.set_scan_to_vk(make_scan_to_vk(layout), editing);
             runtime.quiet.reset();
             if (editing) runtime.graphics.notes_layout();
@@ -495,11 +505,20 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
         std::any_of(original.begin(), original.begin()+*count, [](const Event& e) {
             return e.offset == DIMOFS_BUTTON0 && (e.data & overlay_input::kPressed);
         });
-    const auto screenshots = available && runtime.reader.active && source == Device::Keyboard && *count
+    // Mouse overflow loses transitions, not focus. Keep a visible editor
+    // modal and discard the incomplete batch. Still close on keyboard loss,
+    // missing frames, focus changes or an expired launcher heartbeat.
+    const bool recoverEditor = mouseRecovering && runtime.reader.active && runtime.reader.editing() && input_open();
+    const bool discardMouse = recoverEditor && source == Device::Mouse;
+    if (discardMouse) {
+        runtime.graphics.cancel_editor_mouse();
+        runtime.reader.pressing = false;
+    }
+    const auto screenshots = (available || recoverEditor) && runtime.reader.active && source == Device::Keyboard && *count
         ? screenshot_keys(wikiGame) : overlay_input::ScreenshotKeys{};
-    const auto filtered = runtime.input.process(source, original.data(), *count, available, releaseReady,
+    const auto filtered = runtime.input.process(source, original.data(), *count, available || recoverEditor, releaseReady,
                                                 routed.data(), routed.size(), now, mouseRecovering,
-                                                openReader, runtime.reader.active, runtime.reader.showingNotes, screenshots);
+                                                openReader, runtime.reader.active, runtime.reader.editing(), screenshots);
     if (filtered.overflow) {
         // Bounded input plus the statically sized output makes this impossible.
         runtime.disabled = true;
@@ -514,10 +533,10 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
         // rearming waits for both drains.
         pending.append(item.event);
     }
-    const auto inputCount = *count;
+    const auto inputCount = discardMouse ? 0u : *count;
     *count = static_cast<DWORD>(runtime.pending[index].drain(events, capacity));
     if (openReader && input_open()) {
-        runtime.reader.open(float(runtime.frame.width), float(runtime.frame.height), cursor.over_notes());
+        runtime.reader.open(float(runtime.frame.width), float(runtime.frame.height), cursor.over_notes(),cursor.over_stashes());
     } else if (runtime.reader.active && input_open()) {
         for (size_t i = 0; i < inputCount; ++i) {
             const auto& e = original[i];
@@ -529,14 +548,14 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
                 if (down && reader.pressing) continue;
                 reader.pressing = down;
                 if (down && cursor.over_tab()) {
-                    if (reader.showingNotes!=cursor.over_notes()) {
+                    if (reader.showingNotes!=cursor.over_notes() || reader.showingStashes!=cursor.over_stashes()) {
                         const auto saved = cursor;
                         if (reader.showingNotes) runtime.graphics.notebook.flush(runtime.requests->notebook);
                         runtime.graphics.close();
                         reader.close();
                         runtime.requests->wikiFrame.store(0);
                         reader.cursor = saved;
-                        reader.open(float(runtime.frame.width),float(runtime.frame.height),saved.over_notes());
+                        reader.open(float(runtime.frame.width),float(runtime.frame.height),saved.over_notes(),saved.over_stashes());
                         reader.pressing = true;
                     }
                     continue;
@@ -546,7 +565,7 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
                     break;
                 }
             }
-            if (reader.showingNotes) {
+            if (reader.editing()) {
                 if (source==Device::Mouse)
                     runtime.graphics.notes_mouse(cursor.x*runtime.frame.width/1024,cursor.y*runtime.frame.height/768,
                                                  e.offset,static_cast<LONG>(e.data));
@@ -596,6 +615,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const o
             InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(address), nullptr, nullptr))
             return 0;
     }
+    if (request->observeDecay>1 || request->observeStashes>1 ||
+        (request->observeStashes && !request->wikiSlot) ||
+        bool(request->decaySlot)!=bool(request->observeDecay || request->observeStashes) ||
+        (request->decayWorldSlot && !request->observeDecay)) return 0;
     if (request->decayGame || request->decayLua || request->decaySlot) {
         const auto address = request->decaySlot;
         if (!request->decayGame || !request->decayLua ||
@@ -639,6 +662,11 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const o
     runtime.status = status;
     runtime.requests = reinterpret_cast<overlay::Requests*>(request->requests);
     runtime.input = overlay_input::Gate(status->hotkey);
+    if (request->observeStashes) {
+        wchar_t exe[1024];
+        auto count = GetModuleFileNameW(nullptr,exe,_countof(exe));
+        if (count && count<_countof(exe)) runtime.graphics.stashes.icons.prepare(exe);
+    }
     if (request->wikiSlot) {
         wikiGame = request->wikiGame;
         wikiEngine = request->engine;
@@ -651,9 +679,11 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const o
         if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(request->slots[i]), entries[i], nullptr))
             return 0;
     }
-    if (request->decaySlot &&
-        artifactdecay::initialize(request->decayGame, request->decayLua, request->decaySlot, status->heartbeat) &&
-        request->decayWorldSlot) {
+    const bool observing = request->decaySlot &&
+        artifactdecay::initialize(request->decayGame, request->decayLua, request->decaySlot, status->heartbeat,
+                                  request->observeDecay!=0, request->observeStashes!=0);
+    runtime.graphics.stashes.observing = observing && request->observeStashes;
+    if (observing && request->decayWorldSlot) {
         engineBase = request->engine;
         gameBase = request->decayGame;
         r2Base = request->decayRenderer;

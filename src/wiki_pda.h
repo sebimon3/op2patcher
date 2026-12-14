@@ -33,7 +33,7 @@ struct Pda {
     BYTE* pointer = nullptr;
     Cursor strip{};
     float sx = 0, sy = 0, gap = 0;
-    bool showWiki = false, showNotes = false;
+    bool showWiki = false, showNotes = false, showStashes = false;
 
     template<class T> static T get(const BYTE* obj, size_t offset) {
         T value;
@@ -91,8 +91,14 @@ struct Pda {
             tab = {left,end.top,right,end.bottom};
             return right > left+15 && right < 834;
         };
-        return (showWiki || showNotes) && gap > 0 && (!showWiki || append(strip.wiki,"Wiki")) &&
-               (!showNotes || append(strip.notes,"Notes"));
+        if (!(gap > 0) || (showWiki && !append(strip.wiki,"Wiki")) ||
+            (showNotes && !append(strip.notes,"Notes"))) return false;
+        // A wide translation must not displace previously fitting tabs.
+        if (showStashes && !append(strip.stashes,"Stashes")) {
+            strip.stashes = {};
+            showStashes = false;
+        }
+        return showWiki || showNotes || showStashes;
     }
 
     bool locate(bool active) {
@@ -117,7 +123,7 @@ struct Pda {
         if (index != strip.current) activate(control,index);
     }
 
-    void draw(void* window, void(*children)(void*), bool active, bool editing) const {
+    void draw(void* window, void(*children)(void*), bool active, bool editing, bool stashes = false) const {
         constexpr int last = Cursor::count-1;
         const auto caption = [&](int i, bool hovered) {
             return get<uint32_t>(buttons[i],hovered && buttons[i][0x12b] ? 0x124 : 0x118);
@@ -136,7 +142,7 @@ struct Pda {
             if (buttons[i][0x82]) put(text[i],0x88,colors[i]);
 
         const auto position = get<uint64_t>(indicator,9);
-        for (const auto& r : {strip.wiki,strip.notes}) if (r.right > r.left) {
+        for (const auto& r : {strip.wiki,strip.notes,strip.stashes}) if (r.right > r.left) {
             const float sign[2]{r.left,r.top + std::floor((r.bottom-r.top-11)*.5f)};
             drawSign(indicator,sign);
         }
@@ -156,7 +162,8 @@ struct Pda {
             out(font,(r.left+12+get<float>(buttons[last],0x1a8))*sx,y,"%s",name);
         };
         if (showWiki) label(strip.wiki,"Wiki",active && !editing);
-        if (showNotes) label(strip.notes,"Notes",active && editing);
+        if (showNotes) label(strip.notes,"Notes",active && editing && !stashes);
+        if (showStashes) label(strip.stashes,"Stashes",active && stashes);
         flush(font);
         put(font,alignment,style);
     }

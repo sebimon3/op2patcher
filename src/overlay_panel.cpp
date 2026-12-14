@@ -225,6 +225,8 @@ void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {
         text_wrapped("Preloads Fandom at game launch. Closes after 30 minutes outside Wiki.");
     draw_startup_checkbox(busy, PdaNotes, "PDA Notes");
     text_wrapped("Notes and checklists are shared across saves in notes.json beside the launcher.");
+    draw_startup_checkbox(busy, PdaStashes, "PDA Stashes (experimental)");
+    text_wrapped("Preview transfers between nearby rucksacks and your pack. Names are saved in stashes.json.");
 
     ImGui::SeparatorText("Artifact decay");
     draw_startup_checkbox(busy, ArtifactDecay, "Enable artifact decay readout##artifact_decay_master");

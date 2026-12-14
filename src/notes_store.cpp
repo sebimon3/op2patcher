@@ -40,22 +40,26 @@ bool replace(const std::filesystem::path& path, const std::string& bytes, bool o
 }
 } // namespace
 
-void Store::start(const std::filesystem::path& directory, Status& status) {
+void Store::start(const std::filesystem::path& directory, Status& status, bool stashes) {
     *this = {};
-    file_ = directory / L"notes.json";
+    stashes_ = stashes;
+    file_ = directory / (stashes ? L"stashes.json" : L"notes.json");
     Book book;
+    StashNames names;
     if (directory.empty() || !read_file(file_, original_) ||
-        (!original_.empty() && !book.load(original_))) {
+        (!original_.empty() && !(stashes ? names.load(original_) : book.load(original_)))) {
         status.result.store(Result::Invalid);
         return;
     }
-    status.initial.publish(book.encode());
+    status.initial.publish(stashes ? names.encode() : book.encode());
     status.result.store(Result::Ready);
 }
 
 Result Store::save(const std::string& data) {
     Book check;
-    if (!check.load(data) || check.encode()!=data) return Result::Failed;
+    StashNames names;
+    if (stashes_ ? (!names.load(data) || names.encode()!=data) :
+                   (!check.load(data) || check.encode()!=data)) return Result::Failed;
     // Serialize the compare/replace operation across simultaneous launchers.
     auto lockPath = file_;
     lockPath += L".lock";

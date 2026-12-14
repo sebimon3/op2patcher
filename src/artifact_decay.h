@@ -90,7 +90,7 @@ inline Hud make_hud(const Sample& sample, const Options& options, uint64_t now) 
 }
 
 bool initialize(uint64_t game, uint64_t lua, uint64_t slot,
-                const std::atomic<uint64_t>& heartbeat) noexcept;
+                const std::atomic<uint64_t>& heartbeat, bool decay = true, bool stashes = false) noexcept;
 Sample read(uint64_t now) noexcept;
 void set_boundary_polling(uint64_t engine, uint64_t game, bool active) noexcept;
 

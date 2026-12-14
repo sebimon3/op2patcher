@@ -440,10 +440,11 @@ namespace patcher {
         const bool thirdPersonCandidate = selected_type("third_person");
         const bool headBobCandidate = selected_type("zero_head_bob");
         const bool loadingCandidate = selected_type(loading::patchId);
-        const bool notesCandidate = selected_type("pda_notes");
+        const bool stashCandidate = selected_type("pda_stashes");
+        const bool notesCandidate = selected_type("pda_notes") || stashCandidate;
         const bool pdaCandidate = selected_type("pda_wiki") || notesCandidate;
         const bool loadingHooks = loadingCandidate || notesCandidate;
-        const char* loadingLabel = loadingCandidate ? "Enhanced loading screen" : "PDA Notes font";
+        const char* loadingLabel = loadingCandidate ? "Enhanced loading screen" : "PDA text font";
         if ((pdaCandidate && !overlayOptions) || (overlayOptions &&
             (!overlayOptions->session || !childProcess || !childPid ||
              (!overlay::valid_hotkey(overlayOptions->hotkey) &&
@@ -695,6 +696,7 @@ namespace patcher {
                 deferred.push_back(&def);
             } else if (type == "keyboard_layout" || type == "third_person" || type == "zero_head_bob" ||
                        type == quickload::patchId || type == loading::patchId || type == "pda_wiki" || type == "pda_notes" ||
+                       type == "pda_stashes" ||
                        type == "source_air_strafing" || type == "source_bunny_hopping" ||
                        type == "source_hold_to_hop" || type == artifactdecay::patchId) {
                 // Verified startup patches are installed outside this loop.
@@ -816,7 +818,7 @@ namespace patcher {
                                                overlayRequest.wikiCursorSlot, error)) return false;
                     overlayRequest.wikiGame = xrBase;
                 }
-                if (decayCandidate && !overlay::install_decay(pi.hProcess, startupGameFile.value, xrBase,
+                if ((decayCandidate || stashCandidate) && !overlay::install_decay(pi.hProcess, startupGameFile.value, xrBase,
                                                               overlayRequest.decaySlot, error))
                     return false;
                 return !keyboardCandidate || keyboardlayout::install_game(pi.hProcess, gameBase, xrBase, error);
@@ -998,9 +1000,11 @@ namespace patcher {
                     verify_file(path, luaHash, luaFile, verificationError)) {
                     overlayRequest.decayGame = reticleGameBase;
                     overlayRequest.decayLua = lua;
+                    overlayRequest.observeStashes = stashCandidate;
+                    overlayRequest.observeDecay = decayCandidate;
                 } else {
                     overlayRequest.decaySlot = 0; // the relay continues to call the untouched Lua import
-                    log_line(log, "Artifact decay unavailable: could not verify the loaded xrLua.dll.", true);
+                    log_line(log, "PDA/decay observer unavailable: could not verify the loaded xrLua.dll.", true);
                 }
             }
             if (!overlayRequest.decaySlot) {

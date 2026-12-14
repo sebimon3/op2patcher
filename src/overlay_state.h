@@ -51,6 +51,7 @@ enum Patch : uint32_t {
     LoadingScreen = 512u,
     PdaWiki = 1024u,
     PdaNotes = 2048u,
+    PdaStashes = 4096u,
 };
 
 struct FovOptions {
@@ -103,6 +104,7 @@ struct Status {
     std::atomic<uint64_t> ack{0};
     Channel<wiki::Offer> wikiOffer;
     notes::Status notebook;
+    notes::Status stashNames;
 };
 
 struct Requests {
@@ -113,6 +115,7 @@ struct Requests {
     Channel<Edit> edit;
     std::atomic<uint64_t> wikiFrame{0};
     notes::Changes notebook;
+    notes::Changes stashNames;
 };
 
 static_assert(sizeof(std::atomic<uint64_t>) == 8 && std::atomic<uint64_t>::is_always_lock_free);

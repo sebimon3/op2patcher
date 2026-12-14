@@ -1,9 +1,15 @@
 #pragma once
 
 #include <string>
+#include <map>
 #include <vector>
 
 namespace notes {
+struct StashNames {
+    std::map<std::string,std::string> labels;
+    std::string encode() const;
+    bool load(const std::string& bytes);
+};
 struct Task {
     std::string text;
     bool done = false;

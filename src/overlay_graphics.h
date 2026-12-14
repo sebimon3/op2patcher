@@ -3,7 +3,9 @@
 #include "overlay_panel.h"
 #include "wiki_panel.h"
 #include "notes_panel.h"
+#include "stash_panel.h"
 #include <d3d9.h>
+#include <chrono>
 
 struct ImGuiContext;
 
@@ -25,11 +27,13 @@ public:
     bool draw_wiki(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
                    wiki::Panel& reader, const wiki::Offer& offer);
     notes::Panel notebook;
+    stash::Panel stashes;
     bool draw_notes(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
-                    const wiki::Cursor& cursor, const Status& status, Requests& requests);
+                    const wiki::Cursor& cursor, const Status& status, Requests& requests, bool showStashes = false);
     void notes_key(unsigned scan, bool down, HKL layout, uint64_t now);
     void notes_layout();
     void notes_mouse(float x, float y, unsigned offset, LONG data);
+    void cancel_editor_mouse();
     bool draw(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
               const Status& status, Requests& requests, const artifactdecay::Sample& decay = {});
     void draw_decay_hud(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
@@ -44,14 +48,14 @@ public:
 
 private:
     bool init(IDirect3DDevice9& device);
-    void prepare_frame(const Frame& frame, uint64_t now);
+    void prepare_frame(const Frame& frame);
     Panel panel_;
     ImGuiContext* context_ = nullptr;
     IDirect3DDevice9* device_ = nullptr;
     bool resetting_ = false;
     bool active_ = false;
     bool editing_ = false;
-    uint64_t lastFrame_ = 0;
+    std::chrono::steady_clock::time_point lastFrame_{};
     float x_ = 0, y_ = 0;
 };
 

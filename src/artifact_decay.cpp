@@ -1,6 +1,8 @@
 #include "artifact_decay.h"
 #include "artifact_decay_script.h"
 #include "settings_channel.h"
+#include "stash.h"
+#include "stash_script.h"
 
 #include <windows.h>
 
@@ -44,6 +46,7 @@ struct LuaApi {
     void (*pushValue)(Lua*, int);
     void (*pushBoolean)(Lua*, int);
     void (*pushLight)(Lua*, void*);
+    void (*pushBytes)(Lua*, const char*, size_t);
     void (*rawGet)(Lua*, int);
     int (*loadBuffer)(Lua*, const char*, size_t, const char*);
     int (*protectedCall)(Lua*, int, int, int);
@@ -69,6 +72,8 @@ uint64_t lastPoll = 0;
 uint64_t lastDeadline = 0;
 Sample lastSample{};
 char registryKey;
+char stashKey;
+bool stashEnabled = false;
 
 template<typename T>
 bool bind(T& target, HMODULE module, const char* name) {
@@ -83,6 +88,7 @@ bool resolve_lua(HMODULE module) {
         bind(lua.getInfo, module, "lua_getinfo") && bind(lua.pushValue, module, "lua_pushvalue") &&
         bind(lua.pushBoolean, module, "lua_pushboolean") && bind(lua.toString, module, "lua_tolstring") &&
         bind(lua.pushLight, module, "lua_pushlightuserdata") && bind(lua.rawGet, module, "lua_rawget") &&
+        bind(lua.pushBytes, module, "lua_pushlstring") &&
         bind(lua.loadBuffer, module, "luaL_loadbuffer") && bind(lua.protectedCall, module, "lua_pcall") &&
         bind(lua.toNumber, module, "lua_tonumber") && bind(lua.toBoolean, module, "lua_toboolean") &&
         bind(lua.toPointer, module, "lua_topointer");
@@ -162,6 +168,33 @@ Sample poll(Lua* state, int top, uint64_t now, bool wantBoundary,
     return result;
 }
 
+void snapshot_stashes(Lua* state, int top, uint64_t now) {
+    lua.pushLight(state,&stashKey);
+    lua.rawGet(state,registryIndex);
+    if (lua.type(state,-1)!=functionType) {
+        lua.setTop(state,top);
+        if (lua.loadBuffer(state,stash::observer,sizeof(stash::observer)-1,"=PDA Stashes")!=0)
+            return stash::publish(nullptr,0,now);
+        lua.pushLight(state,&stashKey);
+        if (lua.protectedCall(state,1,1,0)!=0 || lua.type(state,-1)!=functionType)
+            return stash::publish(nullptr,0,now);
+    }
+    lua.pushValue(state,top-1);
+    const auto command = stash::claim(now);
+    if (!command.empty()) lua.pushBytes(state,command.data(),command.size());
+    if (lua.protectedCall(state,command.empty() ? 1 : 2,1,0)!=0 || lua.type(state,-1)!=stringType) {
+        stash::completed("",now);
+        return stash::publish(nullptr,0,now);
+    }
+    size_t length = 0;
+    auto bytes = lua.toString(state,-1,&length);
+    if (!command.empty()) {
+        stash::completed(std::string(bytes,length),now);
+        return;
+    }
+    stash::publish(bytes,length,now);
+}
+
 void observe(Lua* state, int arguments, int results) {
     if (!state || arguments != 2 || results != 0) return;
     const auto now = GetTickCount64();
@@ -171,9 +204,12 @@ void observe(Lua* state, int arguments, int results) {
         ~Release() { sampling.clear(std::memory_order_release); }
     } release;
     const auto thread = GetCurrentThreadId();
+    const bool wantStashes = stashEnabled && stash::due(now);
+    if (!wantStashes && !enabled.load(std::memory_order_acquire)) return;
     const bool wantBoundary = boundaryPolling.load(std::memory_order_acquire);
     const auto interval = wantBoundary ? boundaryInterval : sampleInterval;
-    if ((actorThread && thread != actorThread) || recent(now, lastPoll, interval - 1)) return;
+    const bool pollDecay = enabled.load(std::memory_order_acquire) && !recent(now, lastPoll, interval - 1);
+    if ((actorThread && thread != actorThread) || (!wantStashes && !pollDecay)) return;
     const auto top = lua.getTop(state);
     // The other caller of the stock template passes an integer to
     // on_state_change. Only the local actor binder's script may publish.
@@ -184,7 +220,13 @@ void observe(Lua* state, int arguments, int results) {
     lua.setTop(state, top);
     if (!actorScript) return;
     actorThread = thread;
-    lastPoll = now;
+    if (pollDecay) lastPoll = now;
+    if (wantStashes) {
+        try { snapshot_stashes(state,top,now); }
+        catch (...) { stash::publish(nullptr,0,now); }
+        lua.setTop(state,top);
+    }
+    if (!pollDecay || !enabled.load(std::memory_order_acquire)) return;
     uint64_t nextDeadline = 0;
     const void* timer = nullptr;
     const auto scene = wantBoundary ? boundary::gameplay_scene(boundaryEngine.load(std::memory_order_relaxed),
@@ -218,15 +260,16 @@ int binder_call(Lua* state, int arguments, int results) {
 } // namespace
 
 bool initialize(uint64_t game, uint64_t vm, uint64_t slot,
-                const std::atomic<uint64_t>& heartbeat) noexcept {
+                const std::atomic<uint64_t>& heartbeat, bool decay, bool stashes) noexcept {
     const auto module = GetModuleHandleW(L"xrLua.dll");
     if (!module || vm != reinterpret_cast<uint64_t>(module) ||
         game != reinterpret_cast<uint64_t>(GetModuleHandleW(L"xrGame.dll")) ||
         !resolve_lua(module) || original != *reinterpret_cast<const BinderCall*>(game + binderImport)) return false;
     hostHeartbeat = &heartbeat;
+    stashEnabled = stashes;
     if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot),
                                           reinterpret_cast<void*>(&binder_call), nullptr)) return false;
-    enabled.store(true, std::memory_order_release);
+    enabled.store(decay, std::memory_order_release);
     return true;
 }
 

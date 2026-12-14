@@ -118,7 +118,12 @@ void Panel::reset_keys() {
 
 void Panel::character(unsigned vk, unsigned sc, HKL layout) {
     wchar_t text[8]{};
-    const int count = ToUnicodeEx(vk,sc,keys_,text,8,4,layout);
+    // DirectInput reports right Alt without Windows' synthetic Ctrl for AltGr.
+    // Supply it only for translation, never for editor or selection shortcuts.
+    BYTE state[256];
+    std::copy_n(keys_,256,state);
+    if (state[VK_RMENU]) state[VK_CONTROL] = 128;
+    const int count = ToUnicodeEx(vk,sc,state,text,8,4,layout);
     for (int i=0;i<count && i<8;++i)
         if (text[i]>=32 && text[i]!=127) ImGui::GetIO().AddInputCharacterUTF16(text[i]);
 }
