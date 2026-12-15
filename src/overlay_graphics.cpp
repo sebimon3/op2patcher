@@ -251,6 +251,9 @@ void Graphics::wheel(float delta) {
 
 void Graphics::close() {
     panel_.close();
+    // Wiki also uploads the shared DEFAULT-pool PDA skin, but never
+    // enters the editor cleanup below. Release it before D3D9 Reset.
+    if (!editing_) stashes.icons.close();
     if (!active_ && !editing_) return;
     ContextScope scope(context_);
     if (editing_) {
