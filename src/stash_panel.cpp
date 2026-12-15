@@ -1258,7 +1258,8 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
         dirty_ = false;
     }
     if (ImGui::IsKeyPressed(ImGuiKey_F24,false)) {
-        if (review_) review_.reset();
+        if (!confirmation().empty()) confirm(false,now);
+        else if (review_) review_.reset();
         else if (reorder_ || drag_.limit || !dial_.row.section.empty()) { cancel_drag(); ImGui::ClearActiveID(); }
         else if (ImGui::IsAnyItemActive()) ImGui::ClearActiveID();
         else if (marked_.size()>1 || allMarked_) { clear_marks(); selected_ = {}; }
@@ -1328,6 +1329,23 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
     }
     finish_drag();
     finish_dial(now);
+    constexpr auto storagePopup = "Special storage###specialStorage";
+    const auto changesText = confirmation();
+    if (!changesText.empty() && !ImGui::IsPopupOpen(storagePopup)) ImGui::OpenPopup(storagePopup);
+    ImGui::SetNextWindowSize({std::min(w*.94f,47*s),16*s});
+    if (ImGui::BeginPopupModal(storagePopup,nullptr,plain)) {
+        text(amber,"This entire transfer cannot be undone. It clears undo history.");
+        ImGui::BeginChild("effects",{0,-2.1f*s});
+        ImGui::TextWrapped("%s",changesText.c_str());
+        ImGui::EndChild();
+        const bool accept = ImGui::Button("Confirm transfer");
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel") || accept || changesText.empty()) {
+            confirm(accept,now);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
     ImGui::PopStyleColor();
     ImGui::End();
     ImGui::PopItemFlag();

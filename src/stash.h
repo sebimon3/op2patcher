@@ -88,6 +88,8 @@ bool submit(const std::shared_ptr<const Snapshot>&, const Order&, int radius, ui
 std::string claim(uint64_t now);
 void completed(const std::string& result, uint64_t now);
 std::string status();
+std::string confirmation();
+void confirm(bool accept, uint64_t now);
 Route route(const Snapshot&, const View&, const std::string& section, bool take, int quantity,
             int bag, int source = -1, int condition = -1);
 inline int shortcut(int unit, int available, bool shift, bool ctrl) {

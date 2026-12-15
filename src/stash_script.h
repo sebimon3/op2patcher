@@ -6,9 +6,8 @@ namespace stash {
 inline constexpr char observer[] = R"lua(
 local key = ...
 local previous, owners, display
--- The list UI can split an object into several records or change global
--- playback state. Only accept deposits that have a one-record representation.
-local function deposit_check(obj,section,cat)
+-- Inspect only the resolved objects, never the entire displayed stack.
+local function deposit_check(obj,section,cat,plan)
     if cat==1 then
         if section=="wpn_shmel" or obj:has_silencer()~=false or obj:has_scope()~=false or
            obj:has_grenadelauncher()~=false or obj:get_ammo_in_magazine()~=0 then
@@ -19,18 +18,36 @@ local function deposit_check(obj,section,cat)
         assert(class and clsid.equ_exo)
         if class==clsid.equ_exo then
             local exo=obj:get_exo_outfit()
-            if not exo or exo:is_charged()~=false then return "Charged suit: use the rucksack directly" end
+            if not exo then return "Cannot verify suit" end
+            if exo:is_charged()~=false then
+                if not exo.get_charge_info then return "Charged suit cannot be inspected" end
+                local c=exo:get_charge_info()
+                assert(c.charge>=0 and c.charge<=1)
+                plan("Discharge",c.section,9,math.floor(math.round(c.charge,2)*100+.5),c.charge)
+            end
         end
     elseif section:find("player") then
-        if player_ogg.work_flash_return()~=-1 then return "Music player in use" end
+        local flash=player_ogg.work_flash_return()
+        if flash~=-1 then
+            if not player_ogg.s_stop or not player_ogg.ring_set or not player_ogg.work_flash_set then
+                return "Music player in use"
+            end
+            assert(type(flash)=="number")
+            plan("Stop",nil,nil,nil,flash)
+        end
     elseif section:find("portable_charger") then
         local state=obj:binded_object().binderDataTable
         if next(state.than) or next(state.what) then return "Empty the charger first" end
     elseif section:find("arc_art_box_") then
-        if next(obj:binded_object().binderDataTable) then return "Empty the artifact container first" end
+        for _,value in pairs(obj:binded_object().binderDataTable) do
+            if type(value)~="table" or not value.section then return "Cannot verify container contents" end
+            plan("Empty",value.section,7,100)
+        end
     end
 end
 local function transfer(command, actor, bags, carried, info)
+    local approved=command:match("\nconfirm\n(.*)$")
+    if approved then command=command:sub(1,#command-#approved-8) end
     local radius = tonumber(command:match("^(%d+)\n"))
     local viewer = safe_StorageViewer.StorageViewer
     local size, index, insert = viewer.GetDataSize, viewer.GetItemIndex, viewer.InsertToTableGrouped
@@ -112,6 +129,7 @@ local function transfer(command, actor, bags, carried, info)
         return "ok"
     end
     local tasks, sizes, reserved = {}, {}, {}
+    local effects,extras={},{}
     local boxes=command:match("\nboxes ([%d,]+)\n")
     local nextBox=boxes and boxes:gmatch("(%d+),")
     local function schedule(task)
@@ -172,11 +190,37 @@ local function transfer(command, actor, bags, carried, info)
                     if not obj or obj.parent_id~=actor:id() or obj:section_name()~=section then
                         return "no:Item ownership changed"
                     end
-                    local ok,reason=pcall(deposit_check,item.object,section,cat)
+                    local action,cell,charge
+                    local function plan(kind,extra,group,cond,state)
+                        assert(#effects<512)
+                        if extra then
+                            assert(#extra<=128 and extra:match("^[%w_.%-]+$") and system_ini():section_exist(extra))
+                            assert(not info[extra] or info[extra].cat==group)
+                            local key=id..":"..extra..":"..cond
+                            local out=extras[key]
+                            if not out then
+                                local existing=bag.storage_data[group]
+                                if not index(helper,existing,extra,cond) then
+                                    sizes[id]=(sizes[id] or size(helper,bag.storage_data))+#extra+12
+                                end
+                                out={bag=bag,cat=group,section=extra,condition=cond,count=0}
+                                extras[key]=out
+                            end
+                            assert(out.cat==group)
+                            out.count=out.count+1
+                        end
+                        action=kind
+                        cell,charge=extra,state
+                        effects[#effects+1]=table.concat({kind,item.id,section,id,extra or "-",cond or 0,
+                            string.format("%.17g",state or 0)}," ")
+                    end
+                    local ok,reason=pcall(deposit_check,item.object,section,cat,plan)
                     if not ok then return "no:Cannot verify item state: use the rucksack directly" end
                     if reason then return "no:"..reason end
                     reserved[item.id]=true
-                    schedule({id=item.id,target=target,n=item.count,section=section})
+                    if sizes[id] and sizes[id]>6000 then return "no:Rucksack full" end
+                    schedule({id=item.id,target=target,n=item.count,section=section,action=action,
+                        object=item.object,cell=cell,charge=charge})
                     left=left-item.count
                     if left==0 then break end
                     if exact then wanted=tonumber(nextBox()) end
@@ -187,7 +231,27 @@ local function transfer(command, actor, bags, carried, info)
     end
     if nextBox and nextBox() then return "no:Box sizes changed" end
     if #tasks<1 or #tasks>256 then return "no:Move 1 to 256 objects at once" end
+    table.sort(effects)
+    local token=table.concat(effects,"\n")
+    if approved and (token=="" or token~=approved) then return "no:Item state changed. Try again." end
+    if not approved and token~="" then return "ask:"..token end
     local function apply()
+        -- All capacity and confirmation checks above precede these stock calls.
+        local stopped=false
+        for _,t in ipairs(tasks) do
+            if t.action=="Discharge" then
+                local c=t.object:get_exo_outfit():discharge()
+                assert(c.section==t.cell and c.charge==t.charge)
+            elseif t.action=="Empty" then
+                t.object:binded_object().binderDataTable={}
+            elseif t.action=="Stop" and not stopped then
+                player_ogg.ring_set(false)
+                player_ogg.s_stop()
+                player_ogg.work_flash_set(-1)
+                assert(player_ogg.work_flash_return()==-1)
+                stopped=true
+            end
+        end
         for _,t in ipairs(tasks) do
             if t.target then
                 local obj=assert(server_object(t.id))
@@ -213,6 +277,11 @@ local function transfer(command, actor, bags, carried, info)
                 row.params.count=row.params.count-t.n
                 if row.params.count==0 then t.rows[t.k]=nil end
             end
+        end
+        for _,out in pairs(extras) do
+            local root=out.bag.storage_data
+            root[out.cat]=root[out.cat] or {}
+            insert(helper,root[out.cat],out.section,out.cat,out.condition,nil,out.count)
         end
     end
     give_info("biznes_remove_special_item")

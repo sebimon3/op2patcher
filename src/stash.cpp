@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cmath>
 #include <set>
+#include <sstream>
 #include <mutex>
 #include <tuple>
 #include <string_view>
@@ -14,10 +15,12 @@ std::atomic<uint64_t> demand{0}, sampled{0}, opened{0};
 std::shared_ptr<const Snapshot> latest;
 std::string previous;
 std::mutex guard;
-enum class Phase { Idle, Queued, Applying, Checking, Blocked };
+enum class Phase { Idle, Queued, Applying, Review, Checking, Blocked };
 Phase phase = Phase::Idle;
 bool firstCheck = false;
 std::string message, command;
+std::string review;
+bool irreversible = false;
 uint64_t since = 0;
 std::shared_ptr<const Snapshot> basis;
 using Key = std::tuple<int,std::string,int>;
@@ -90,7 +93,9 @@ void check_result(const std::shared_ptr<const Snapshot>& current, uint64_t now) 
             match = false; // Item callbacks can settle after their aggregate counts.
         if (match) {
             phase = Phase::Idle;
-            if (pending && reversing) {
+            if (irreversible) {
+                journal.clear();
+            } else if (pending && reversing) {
                 journal.pop_back();
             } else if (pending) {
                 pending->afterBoxes = boxes(*current,expected);
@@ -99,6 +104,7 @@ void check_result(const std::shared_ptr<const Snapshot>& current, uint64_t now) 
             }
             message = pending ? (reversing ? "Undone " : "Moved ")+std::to_string(units)+"   /   Verified" : "";
             if (pending && equipped) message += " (equipped)";
+            if (pending && irreversible) message += " (no undo)";
             pending.reset();
             basis.reset();
             return;
@@ -245,7 +251,7 @@ std::shared_ptr<const Snapshot> decode(const char* bytes, size_t length) {
 void request(uint64_t now) {
     if (!now) {
         std::lock_guard lock(guard);
-        if (phase==Phase::Queued || phase==Phase::Idle) {
+        if (phase==Phase::Queued || phase==Phase::Review || phase==Phase::Idle) {
             phase = Phase::Idle;
             pending.reset();
             basis.reset();
@@ -388,6 +394,7 @@ static bool queue(const std::shared_ptr<const Snapshot>& data, const Order& orde
     message = "Inventory changed or invalid amount";
     if (!data || data!=read(now) || order.empty() || radius<5 || radius>150) return false;
     expected.clear();
+    irreversible = false;
     withdrawals.clear();
     command = std::to_string(radius)+"\n";
     const int destination = order.front().destination;
@@ -485,7 +492,7 @@ void end_visit() {
     std::lock_guard lock(guard);
     journal.clear();
     pending.reset(); // Late readback must never repopulate the next visit.
-    if (phase==Phase::Queued) {
+    if (phase==Phase::Queued || phase==Phase::Review) {
         phase = Phase::Idle;
         basis.reset();
     }
@@ -522,7 +529,68 @@ std::string claim(uint64_t now) {
         return {};
     }
     phase = Phase::Applying;
-    return std::move(command);
+    return command;
+}
+
+static bool prepare_review(const std::string& token) {
+    if (!pending || reversing || irreversible || token.empty() || token.size()>180000) return false;
+    std::istringstream input(token);
+    std::string line;
+    review.clear();
+    auto label = [](const std::string& key) {
+        auto it = basis->items.find(key);
+        return it==basis->items.end() ? key : it->second.name;
+    };
+    auto after = expected;
+    while (std::getline(input,line)) {
+        std::istringstream fields(line);
+        int id, bag, condition;
+        std::string kind, source, extra, state, tail;
+        if (!(fields>>kind>>id>>source>>bag>>extra>>condition>>state) || fields>>tail ||
+            !identifier(source) || condition<0 || condition>100 ||
+            !basis->items.count(source)) return false;
+        if (std::none_of(pending->order.begin(),pending->order.end(),[&](const Move& m) {
+            return !m.take && m.bag==bag && m.section==source;
+        })) return false;
+        if (kind=="Stop" && extra=="-") review += "Stop playback: "+label(source)+"\n";
+        else {
+            if ((kind!="Discharge" && kind!="Empty") || !identifier(extra)) return false;
+            Key key{bag,extra,condition};
+            if (!after.count(key)) {
+                int count = 0;
+                for (auto& row : basis->rows)
+                    if (row.bag==bag && row.section==extra && row.condition==condition) count+=row.count;
+                after[key] = count;
+            }
+            if (++after[key]>1000000) return false;
+            review += kind+" "+label(source)+"  /  Store "+label(extra)+" ("+std::to_string(condition)+"%)\n";
+        }
+    }
+    if (review.empty()) return false;
+    expected = std::move(after);
+    command += "confirm\n"+token;
+    return true;
+}
+
+std::string confirmation() {
+    std::lock_guard lock(guard);
+    return phase==Phase::Review ? review : std::string{};
+}
+
+void confirm(bool accept, uint64_t now) {
+    std::lock_guard lock(guard);
+    if (phase!=Phase::Review) return;
+    if (accept && basis==read(now)) {
+        irreversible = true;
+        phase = Phase::Queued;
+        since = now;
+        message = "Rechecking transfer...";
+    } else {
+        phase = Phase::Idle;
+        pending.reset();
+        basis.reset();
+        message = accept ? "Inventory changed. Try again." : "Transfer cancelled";
+    }
 }
 
 void completed(const std::string& result, uint64_t now) {
@@ -533,6 +601,16 @@ void completed(const std::string& result, uint64_t now) {
         phase = Phase::Checking;
         firstCheck = true; // Read back on the next actor update; throttle only retries.
         message = "Verifying inventory...";
+    } else if (result.compare(0,4,"ask:")==0) {
+        if (prepare_review(result.substr(4))) {
+            phase = Phase::Review;
+            message = "Confirm special storage";
+        } else {
+            phase = Phase::Idle;
+            pending.reset();
+            basis.reset();
+            message = "Cannot undo or verify special storage";
+        }
     } else if (result.compare(0,3,"no:")==0) {
         phase = Phase::Idle;
         pending.reset();
