@@ -158,8 +158,20 @@ uint64_t wikiEngine = 0;
 bool same_focused_window();
 void close_input();
 
+// Pinned xrGame's actor:alive() (0x78f3f0). Sample only in the PDA
+// draw callback; never retain an actor or condition across frames.
+bool pda_actor_alive() noexcept {
+    __try {
+        const auto actor = wiki::Pda::get<BYTE*>(reinterpret_cast<BYTE*>(wikiGame),0xd453c0);
+        if (!actor || wiki::Pda::get<uint64_t>(actor,0) != wikiGame + 0xbd7cc0) return false;
+        const auto condition = wiki::Pda::get<BYTE*>(actor,0x278);
+        return condition && wiki::Pda::get<float>(condition,8) > 0.f;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void render_pda(void* window, void(*children)(void*), wiki::Pda& pda) {
-    pdaPresent = true;
     pdaDraw = {};
     wikiDrawn = false;
     if (!ready.load(std::memory_order_acquire)) return children(window);
@@ -169,6 +181,10 @@ void render_pda(void* window, void(*children)(void*), wiki::Pda& pda) {
     {
         CallbackLock lock;
         const auto now = GetTickCount64();
+        // The native PDA can keep drawing after death. Treat that as
+        // leaving the PDA, including the visit journal and pending clicks.
+        pdaPresent = runtime.frameThread == GetCurrentThreadId() && pda_actor_alive();
+        if (!pdaPresent && runtime.reader.active) close_input();
         active = runtime.reader.active;
         editing = runtime.reader.editing();
         stashes = runtime.reader.showingStashes;
@@ -180,7 +196,7 @@ void render_pda(void* window, void(*children)(void*), wiki::Pda& pda) {
         pda.showStashes = (runtime.pdaTabs & PdaStashes)!=0;
         pda.showNotes = (runtime.pdaTabs & PdaNotes)!=0;
         pda.showWiki = (runtime.pdaTabs & PdaWiki)!=0;
-        eligible = !runtime.disabled && runtime.frameThread == GetCurrentThreadId() &&
+        eligible = pdaPresent && !runtime.disabled &&
             host_alive(now) && same_focused_window() &&
             (active || runtime.input.phase() != Phase::Open);
         if (eligible && active && runtime.reader.selection >= 0) {
