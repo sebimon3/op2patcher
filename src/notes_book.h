@@ -2,12 +2,14 @@
 
 #include <string>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace notes {
 struct StashNames {
     std::map<std::string,std::string> labels;
     std::map<std::string,int> order, tags, targets;
+    std::set<std::string> excludedArtifacts;
     std::string encode() const;
     bool load(const std::string& bytes);
 };

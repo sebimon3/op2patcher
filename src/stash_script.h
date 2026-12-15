@@ -235,6 +235,21 @@ local function transfer(command, actor, bags, carried, info)
     local token=table.concat(effects,"\n")
     if approved and (token=="" or token~=approved) then return "no:Item state changed. Try again." end
     if not approved and token~="" then return "ask:"..token end
+    -- Prepare generated records before emptying an object. Do not mix an
+    -- extraction with a withdrawal of the same record in one operation.
+    for _,out in pairs(extras) do
+        local rows=out.bag.storage_data[out.cat] or {}
+        local k=index(helper,rows,out.section,out.condition)
+        if k then
+            if reserved[rows[k]] then return "no:Separate the special transfer from restocking" end
+            out.existing=rows[k]
+        else
+            local staged={}
+            out.key=insert(helper,staged,out.section,out.cat,out.condition,nil,out.count)
+            out.new=assert(staged[out.key])
+            assert(not rows[out.key] and out.new.params.count==out.count)
+        end
+    end
     local function apply()
         -- All capacity and confirmation checks above precede these stock calls.
         local stopped=false
@@ -281,7 +296,13 @@ local function transfer(command, actor, bags, carried, info)
         for _,out in pairs(extras) do
             local root=out.bag.storage_data
             root[out.cat]=root[out.cat] or {}
-            insert(helper,root[out.cat],out.section,out.cat,out.condition,nil,out.count)
+            local rows=root[out.cat]
+            local row=out.existing or rows[index(helper,rows,out.section,out.condition)]
+            if row then row.params.count=row.params.count+out.count
+            else
+                assert(not rows[out.key])
+                rows[out.key]=out.new
+            end
         end
     end
     give_info("biznes_remove_special_item")
@@ -289,7 +310,99 @@ local function transfer(command, actor, bags, carried, info)
     disable_info("biznes_remove_special_item")
     return ok and "ok" or "error"
 end
-local function snapshot(binder,command)
+local immuneFields={"burn","shock","strike","wound","radiation","telepatic","chemical_burn","explosion","fire_wound"}
+local function vector(t)
+    local v={}
+    for k,n in pairs(t) do
+        assert(type(k)=="number" and k%1==0 and k>=0 and k<=10 and math.abs(n)<=100)
+    end
+    for i=0,10 do v[i+1]=math.floor((t[i] or 0)*1000000+.5) end
+    return table.concat(v," ")
+end
+local function absorption(ini,sec)
+    if not ini:line_exist(sec,"hit_absorbation_sect") then return end
+    local group=ini:r_string(sec,"hit_absorbation_sect")
+    if not ini:section_exist(group) then return end
+    local values={}
+    for i,field in ipairs(immuneFields) do
+        local name=field.."_immunity"
+        if not ini:line_exist(group,name) then return end
+        values[i-1]=1-ini:r_float(group,name)
+    end
+    return vector(values)
+end
+-- Same actor-relative units as the stock artifact informer. Keep inventory
+-- irradiation separate from the equipped radiation recovery rate.
+local function catalog(ini,eligible)
+    local condition=ini:r_string("actor","condition_sect")
+    local function base(field)
+        assert(ini:line_exist(condition,field))
+        local n=ini:r_float(condition,field)
+        assert(n>0)
+        return n
+    end
+    local fields={"health_restore_speed","psy_health_restore_speed","power_restore_speed",
+        "bleeding_restore_speed","satiety_restore_speed","additional_weight","jump_speed_delta",
+        "inventory_radiation","radiation_restore_speed"}
+    local scale={100/base("satiety_health_v"),100/base("psy_health_v"),1/base("satiety_power_v"),
+        100/base("wound_incarnation_v"),100/base("satiety_v"),1,1,1/base("radiation_v"),-1/base("radiation_v")}
+    local sections,records={},{}
+    ini:iterate_sections(function(_,sec)
+        if ini:line_exist(sec,"class") and ini:r_string(sec,"class")=="ARTEFACT" and
+           ini:line_exist(sec,"inv_name") and sec:match("^[%w_%.%-]+$") and #sec<=128 then
+            sections[#sections+1]=sec
+        end
+    end)
+    table.sort(sections)
+    for _,sec in ipairs(sections) do
+        if eligible(sec) then
+            local values=absorption(ini,sec)
+            if values then
+                local mods={}
+                for i,key in ipairs(fields) do
+                    local n=ini:line_exist(sec,key) and ini:r_float(sec,key) or 0
+                    local v=math.floor(n*scale[i]*100+.5)
+                    assert(math.abs(v)<=10000000000)
+                    mods[i]=string.format("%.0f",v)
+                end
+                records[#records+1]={sec,values,table.concat(mods," ")}
+            end
+        end
+    end
+    assert(#records<=1024)
+    return records
+end
+local function recipes(ini,known)
+    local mod=assert(rawget(_G,"amk_mod"))
+    local rows={}
+    for _,zone in ipairs({"_zharka","_galant","_buzz","_fountain","_mincer","_mosquito_bald",
+        "_gravi_zone","_ice","_sphere","_zavesa","_smallrain","_sakbuzz_average"}) do
+        -- This is the transmutator's read-only, info-portion-filtered list.
+        local list,name=mod.fill_recepti_est(zone)
+        for _,r in pairs(list) do
+            for output in pairs(r.cel or {}) do
+                if known[output] then
+                    local parts={}
+                    for input in pairs(r.komp) do
+                        local label=ini:line_exist(input,"inv_name") and
+                            game.translate_string(ini:r_string(input,"inv_name")) or input
+                        parts[#parts+1]=label
+                    end
+                    table.sort(parts)
+                    local t=mod.get_af_transform_param("vremya",r,list)
+                    local chance=mod.get_af_transform_param("v_udachi",r,list)
+                    local tip=string.format("%s  /  %dd %dh %dm  /  %d%% nominal: %s",name,
+                        t[1],t[2],t[3],chance,table.concat(parts," + "))
+                    rows[#rows+1]=output.."\t"..tip:gsub("%c"," "):sub(1,800)
+                end
+            end
+        end
+    end
+    table.sort(rows)
+    return rows
+end
+local records
+local function snapshot(binder,command,artifacts)
     local db, level = rawget(_G,"db"), rawget(_G,"level")
     local actor = db and db.actor
     if not actor or not binder.object or actor:id() ~= binder.object:id() or
@@ -301,6 +414,7 @@ local function snapshot(binder,command)
     -- Retain only display strings from the preceding sample of this actor.
     -- Always re-read quantities, categories and box sizes for transfer checks.
     local prior = owners and owners[0] == binder and display
+    if not prior then records=nil end
     local current = {}
     local bags, carried = {}, {}
     local function add(...)
@@ -367,7 +481,7 @@ local function snapshot(binder,command)
                 end
             end
         end
-        add("I",id,section,cat,condition,count)
+        if id>=0 then add("I",id,section,cat,condition,count) end
     end
     add("L",level.name())
     local weight = actor:total_weight()
@@ -407,7 +521,7 @@ local function snapshot(binder,command)
         end
         return 100
     end
-    local exclude = {}
+    local exclude,packArts = {},{}
     for slot = 0,actor.slots-1 do
         local obj = actor:item_in_slot(slot)
         if obj and not exclude[obj:id()] then
@@ -429,10 +543,85 @@ local function snapshot(binder,command)
             count = math.max(1,safe_utils.GetAmmoSizeByObj(obj))
         end
         item(0,obj:section(),cat,condition,count)
+        if artifacts and cat==7 then packArts[#packArts+1]=obj end
         if command then
             carried[#carried+1]={id=obj:id(),section=obj:section(),condition=condition,count=count,object=obj}
         end
     end,actor)
+    local onBelt={}
+    if actor.iterate_belt then
+        actor:iterate_belt(function(obj)
+            if obj:is_artefact() then
+                add("T",obj:id(),obj:section(),(condition_of(obj,7)))
+            end
+            if artifacts then onBelt[#onBelt+1]=obj end
+        end)
+    end
+    if artifacts then
+        local first=#lines
+        local ok=pcall(function()
+            local inv=assert(rawget(_G,"Inventory"))
+            local function width(sec)
+                return ini:line_exist(sec,"inv_grid_width") and ini:r_u32(sec,"inv_grid_width") or 1
+            end
+            local occupied=0
+            for _,obj in ipairs(onBelt) do occupied=occupied+width(obj:section()) end
+            add("B",ini:r_u32("inventory","max_belt"),occupied,inv:get_imm_limit(),
+                actor:object("af_invul") and 1 or 0,vector(actor:get_immunities_from_belt()))
+            local function eligible(sec)
+                return ini:line_exist(sec,"belt") and ini:r_bool(sec,"belt") and
+                    ini:line_exist(sec,"inv_grid_width") and
+                    (width(sec)==1 or (width(sec)==2 and
+                        (sec:match("^kolba_") or sec=="osnova_fotik" or sec=="linza_fotik"))) and
+                    ini:line_exist(sec,"inv_grid_height") and ini:r_u32(sec,"inv_grid_height")==1
+            end
+            if not records and ini:line_exist("actor","condition_sect") then
+                local valid,result=pcall(catalog,ini,eligible)
+                if valid then records=result end
+            end
+            local known={}
+            if records then
+                for _,entry in ipairs(records) do
+                    local sec=entry[1]
+                    if not info[sec] or info[sec].cat==7 then
+                        item(-1,sec,7,0,0)
+                        add("C",sec,entry[2],entry[3],width(sec))
+                        known[sec]=true
+                    end
+                end
+                local valid,rows=pcall(recipes,ini,known)
+                if valid then
+                    add("K")
+                    for _,row in ipairs(rows) do add("R",row) end
+                end
+            end
+            local function live(obj,where)
+                if not obj:is_artefact() then return end
+                local sec=obj:section()
+                item(-1,sec,7,0,0)
+                local usable=eligible(sec) and (width(sec)==1 or known[sec]) and not elector:is_quest_item(obj)
+                add("A",where,sec,condition_of(obj,7),1,(usable and "1 " or "0 ")..vector(obj:get_immunities()))
+            end
+            for _,obj in ipairs(onBelt) do live(obj,-1) end
+            for _,obj in ipairs(packArts) do live(obj,0) end
+            local cache={}
+            for id,bag in pairs(bags) do
+                for _,row in pairs(bag.storage_data[7] or {}) do
+                    local sec=row.section
+                    if not cache[sec] then
+                        local valid,values=pcall(function()
+                            return eligible(sec) and (width(sec)==1 or known[sec]) and absorption(ini,sec) or ""
+                        end)
+                        cache[sec]=valid and values or ""
+                    end
+                    local usable=cache[sec]~="" and bag.storage_config.ui_tool=="string_ui"
+                    add("A",id,sec,row.params.condition,row.params.count,(usable and "1 " or "0 ")..
+                        (cache[sec]~="" and cache[sec] or vector({})))
+                end
+            end
+        end)
+        if not ok then for i=#lines,first+1,-1 do lines[i]=nil end end
+    end
     local bytes=table.concat(lines,"\n").."\n"
     if command then
         if bytes~=previous or not owners or owners[0]~=binder then return "no:Inventory changed. Try again." end

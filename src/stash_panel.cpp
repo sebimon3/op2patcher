@@ -1,6 +1,7 @@
 #include "stash_panel.h"
 #include "imgui_internal.h"
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 
 namespace stash {
@@ -54,6 +55,9 @@ void cell(ImVec2 pos, float l, float r, ImU32 col, const std::string& label, boo
 } // namespace
 
 void Panel::close() {
+    search_.cancel();
+    showItem_=false;
+    plan_ = {};
     review_.reset();
     overrides_.clear();
     extras_ = skip_ = false;
@@ -1209,15 +1213,438 @@ void Panel::center(float s, ImFont* heading, const notes::Status& status, notes:
     text(amber,resultText.empty() ? "Double-click or drop to transfer" : resultText);
 }
 
-bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Status& status, notes::Changes& changes) {
-    if (observing) request(now);
+void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const notes::Status& status,notes::Changes& changes) {
+    auto& p=plan_;
+    auto& belt=data_->belt;
+    if (!belt.capacity) {
+        if (!column) text(amber,"Belt data unavailable");
+        return;
+    }
+    constexpr const char* names[]={"Burn","Electric shock","Impact","Wound","Radiation resist","Telepathy",
+        "Chem. burn","Explosion","Bullet-proof","Secondary","Other"};
+    using Phase=ArtifactSearch::State;
+    const auto& excluded=names_.excludedArtifacts;
+    auto reset=[&]{search_.cancel(); p.reset(*data_,radius_,pool_,excluded);};
+    const bool ready=loaded_ && status.result.load()==notes::Result::Ready;
+    auto include=[&](const std::vector<int>& rows,bool use) {
+        auto next=names_;
+        for (int i:rows) {
+            const auto& key=p.available[i].section;
+            if (use) next.excludedArtifacts.erase(key);
+            else next.excludedArtifacts.insert(key);
+        }
+        if (next.excludedArtifacts!=excluded) save_settings(std::move(next),changes);
+    };
+    auto modifier=[](int k,int64_t v) {
+        char buf[64];
+        std::snprintf(buf,sizeof buf,v%100 ? "%+.2f%s" : "%+.0f%s",v/100.,scales[k].unit);
+        return std::string(buf);
+    };
+    auto percent=[](int v) {
+        char buf[32];
+        std::snprintf(buf,sizeof buf,"%+.2f%%",v/10000.);
+        return std::string(buf);
+    };
+    auto row=[&](int i,bool choose=false) {
+        const auto& a=p.available[i];
+        const auto& item=data_->items.at(a.section);
+        auto pos=ImGui::GetCursorScreenPos();
+        const float width=ImGui::GetContentRegionAvail().x;
+        ImGui::PushID(i);
+        float start=0;
+        if (choose) {
+            bool use=!excluded.count(a.section);
+            ImGui::BeginDisabled(!ready);
+            if (ImGui::Checkbox("##include",&use)) include({i},use);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            start=ImGui::GetCursorScreenPos().x-pos.x;
+        }
+        if (ImGui::Selectable("##inspect",inspected_==i,0,{width-start,1.35f*s})) inspected_=i;
+        const auto left=thumbnail(icons,item,pos,start,s,1.35f*s);
+        cell(pos,left,width-4*s,a.usable ? ink : muted,item.name);
+        cell(pos,width-4*s,width,a.bag==-2 ? amber : green,
+            a.bag==-2 ? (belt.recipes.count(a.section) ? "Craft" : "Find") :
+            a.bag<0 ? "Belt" : a.bag==0 ? "Pack" : "#"+code(view_,a.bag),true);
+        if (ImGui::IsItemHovered()) {
+            ImGui::BeginTooltip();
+            text(amber,item.name);
+            if (a.bag>0) text(ink,label(a.bag)+"   x"+number(a.count)+" (estimated)");
+            if (!a.usable) text(muted,"Excluded from planning");
+            for (int k=0;k<11;k++) if (a.values[k]) text(a.values[k]>0 ? green : amber,
+                std::string(names[k])+"  "+percent(a.values[k]));
+            for (int k=0;k<9;k++) if (a.mods[k]) text((a.mods[k]>0)!=(k==exposure) ? green : amber,
+                std::string(scales[k].name)+"  "+modifier(k,a.mods[k]));
+            if (auto it=belt.recipes.find(a.section);it!=belt.recipes.end()) {
+                ImGui::PushTextWrapPos(22*s);
+                for (auto& tip:it->second) text(ink,tip);
+                ImGui::PopTextWrapPos();
+            }
+            ImGui::EndTooltip();
+        }
+        ImGui::PopID();
+    };
+    if (column==0) {
+        title(heading,s,"Artifacts");
+        text(muted,"Belt "+number(belt.occupied)+"/"+number(belt.capacity)+"   /   Nearby "+number(radius_)+" m");
+        for (auto mode:{Pool::Owned,Pool::Unlocked,Pool::All}) {
+            if (mode!=Pool::Owned) ImGui::SameLine();
+            if (ImGui::RadioButton(mode==Pool::Owned?"Owned":mode==Pool::Unlocked?"Unlocked":"All",pool_==mode)) {
+                pool_=mode; reset(); inspected_=-1;
+            }
+        }
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputTextWithHint("##artfind","Find artifact",artSearch_,sizeof artSearch_);
+        ImGui::BeginDisabled(!ready);
+        const bool enable=ImGui::SmallButton("Enable all");
+        ImGui::SameLine();
+        const bool disable=ImGui::SmallButton("Disable all");
+        ImGui::EndDisabled();
+        if (enable || disable) {
+            std::vector<int> rows;
+            for (int i=0;i<int(p.available.size());++i) rows.push_back(i);
+            include(rows,enable);
+        }
+        if (!ready || full_) {
+            ImGui::SameLine();
+            text(amber,"Check stashes.json");
+        }
+        auto lower=[](std::string str) {
+            for (auto& c:str) if (c>='A' && c<='Z') c+='a'-'A';
+            return str;
+        };
+        const auto query=lower(artSearch_);
+        ImGui::BeginChild("available");
+        // Keep solver indices intact, including distinct rolls and physical copies.
+        std::map<std::string,std::vector<int>> groups;
+        std::vector<const std::vector<int>*> order;
+        for (int i=0;i<int(p.available.size());++i) {
+            const auto& a=p.available[i];
+            const auto& name=data_->items.at(a.section).name;
+            if (!query.empty() && lower(name).find(query)==std::string::npos &&
+                a.section.find(query)==std::string::npos) continue;
+            auto& indices=groups[name];
+            if (indices.empty()) order.push_back(&indices);
+            indices.push_back(i);
+        }
+        auto source=[&](int i){return std::min(1,p.available[i].bag);};
+        int last=-4;
+        for (const auto* group:order) {
+            const auto& indices=*group;
+            const int first=indices.front();
+            const bool mixed=std::any_of(indices.begin(),indices.end(),[&](int i){return source(i)!=source(first);});
+            const int location=mixed ? -3 : source(first);
+            if (location!=last) {
+                last=location;
+                text(amber,last==-3 ? "Multiple sources" : last==-2 ? "Hypothetical   /   unlimited" :
+                    last<0 ? "On belt" : last==0 ? "In pack" : "Stored   /   estimated");
+            }
+            if (indices.size()==1) { row(first,true); continue; }
+            const auto& item=data_->items.at(p.available[first].section);
+            const auto& name=item.name;
+            ImGui::PushID(first);
+            const int checked=int(std::count_if(indices.begin(),indices.end(),[&](int i){
+                return !excluded.count(p.available[i].section);
+            }));
+            bool all=checked==int(indices.size());
+            const auto pos=ImGui::GetCursorScreenPos();
+            const float width=ImGui::GetContentRegionAvail().x;
+            ImGui::BeginDisabled(!ready);
+            ImGui::PushItemFlag(ImGuiItemFlags_MixedValue,checked && !all);
+            if (ImGui::Checkbox("##group",&all)) include(indices,all);
+            ImGui::PopItemFlag();
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            const float start=ImGui::GetCursorScreenPos().x-pos.x;
+            bool open=expandedArtifacts_.count(name)!=0;
+            if (ImGui::Selectable("##expand",false,0,{width-start,1.35f*s})) {
+                if (open) expandedArtifacts_.erase(name); else expandedArtifacts_.insert(name);
+                open=!open;
+            }
+            cell(pos,start,start+s,amber,open?"-":"+");
+            const auto left=thumbnail(icons,item,pos,start+s,s,1.35f*s);
+            cell(pos,left,width-4*s,checked ? ink : muted,name);
+            cell(pos,width-4*s,width,muted,number(checked)+"/"+number(int(indices.size())),true);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Included entries / total. Click to view individual stats and sources.");
+            ImGui::PopID();
+            if (open) {
+                ImGui::Indent(1.5f*s);
+                for (int i:indices) row(i,true);
+                ImGui::Unindent(1.5f*s);
+            }
+        }
+        ImGui::EndChild();
+        if (dirty_) reset();
+    } else if (column==1) {
+        if (ImGui::RadioButton("Resistances",!modifiers_)) modifiers_=false;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Modifiers",modifiers_)) modifiers_=true;
+        text(muted,modifiers_ ? "Exposure: maximum   /   Others: minimum" :
+            "Belt only   /   Limit "+number(belt.limit)+"%");
+        const float w=ImGui::GetContentRegionAvail().x;
+        const bool compare=p.started && (inspected_<0 || !showItem_);
+        auto line=[&](int index,const std::string& label,const std::string& current,const std::string& after,
+                      const std::string& item,ImU32 color=amber){
+            auto pos=ImGui::GetCursorScreenPos();
+            // Stock ui_inventory2.xml, relative to the 128px cutout.
+            constexpr int xy[][2]={{46,26},{46,6},{46,46},{46,66},{46,86},{66,6},{66,26},{66,46},{66,66},
+                {},{},{26,6},{86,46},{26,86},{26,66},{26,46},{86,6},{86,86},{26,26},{26,26}};
+            bool icon=index>=0 && xy[index][0] && icons.stats();
+            if (icon) {
+                auto [x,y]=xy[index];
+                ImGui::GetWindowDrawList()->AddImage(reinterpret_cast<ImTextureID>(icons.stats()),pos,
+                    {pos.x+s,pos.y+s},{x/128.f,y/128.f},{(x+18)/128.f,(y+18)/128.f});
+            }
+            cell(pos,icon ? 1.15f*s : 0,w*.36f,ink,label);
+            cell(pos,w*.36f,w*.57f,muted,current,true);
+            const bool harmful=after!="-" && (index==11+exposure ? after[0]=='+' : after[0]=='-');
+            cell(pos,w*.57f,w*.79f,compare ? ink : harmful ? amber : green,after,true);
+            cell(pos,w*.79f,w,color,item,true);
+            ImGui::Dummy({w,1.2f*s});
+        };
+        line(-1,"Type","Belt","Plan",compare ? "Change" : "Item");
+        if (modifiers_ && belt.catalog.empty()) {
+            text(amber,"Modifier data unavailable");
+            return;
+        }
+        for (int k=0;k<(modifiers_?9:11);k++) {
+            int index=modifiers_?11+k:k;
+            auto get=[&](const Resistances& r,const Modifiers& m)->int64_t{return modifiers_?m[k]:r[k];};
+            auto format=[&](int64_t v){return modifiers_?modifier(k,v):percent(int(v));};
+            const auto item=inspected_<0 ? 0 : get(p.available[inspected_].values,p.available[inspected_].mods);
+            const auto current=get(belt.totals,belt.mods), achieved=get(p.best.effects,p.best.mods);
+            if (!modifiers_ && k>=9 && !item && !current && !achieved && !touched_[index]) continue;
+            const auto change=achieved-current;
+            const bool better=index==11+exposure ? change<0 : change>0;
+            const ImU32 tint=!change ? muted : better ? green : IM_COL32(232,137,112,255);
+            auto compact=[&](int64_t v) {
+                auto value=format(v);
+                if (auto i=value.find(".00");i!=std::string::npos) value.erase(i,3);
+                if (ImGui::CalcTextSize(value.c_str()).x>w*.20f) {
+                    char buf[40];
+                    const double units=double(v)/(modifiers_?100.:10000.);
+                    const bool large=std::abs(units)>=1000000;
+                    std::snprintf(buf,sizeof buf,"%+.1f%s%s",units/(large?1000000:1000),large?"M":"k",
+                        modifiers_?scales[k].unit:"%");
+                    value=buf;
+                }
+                return value;
+            };
+            const auto difference=change ? compact(change) : "-";
+            line(index,modifiers_?scales[k].name:names[k],compact(current),p.started ? compact(achieved) : "-",
+                compare ? difference : item ? compact(item) : "-",compare ? tint : amber);
+            if (p.started && ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                text(ink,std::string("Belt: ")+format(current)+"    Plan: "+format(achieved));
+                text(tint,change ? std::string("Change: ")+format(change)+(better?"  (better)":"  (worse)") : "No change");
+                if (inspected_>=0) text(amber,"Item: "+format(item));
+                ImGui::EndTooltip();
+            }
+            ImGui::PushID(index);
+            const int maxTick=modifiers_?scales[k].ticks():belt.limit;
+            const int minTick=modifiers_?0:std::min({-30,int(std::floor(current/10000.)),
+                int(std::floor(targets_[k]/10000.))});
+            auto tick=[&](int64_t v) {
+                if (!modifiers_) return std::clamp(int(std::round(v/10000.)),minTick,maxTick);
+                int lo=0,hi=maxTick;
+                while (lo<hi) {
+                    int mid=(lo+hi)/2;
+                    if (scales[k].value(mid)<v) lo=mid+1; else hi=mid;
+                }
+                return lo;
+            };
+            const int64_t goal=modifiers_?wanted_[k]:targets_[k];
+            auto fraction=[&](int n){return float(n-minTick)/(maxTick-minTick);};
+            int t=tick(goal);
+            auto pos=ImGui::GetCursorScreenPos();
+            auto* draw=ImGui::GetWindowDrawList();
+            float h=ImGui::GetFrameHeight();
+            draw->AddRectFilled(pos,{pos.x+w,pos.y+h},rail,2);
+            ImU32 fill=IM_COL32(229,226,209,116);
+            if (p.started && touched_[index]) {
+                const float delta=float(achieved-goal)*(index==11+exposure?-1:1);
+                const float range=std::max(std::abs(float(goal)),modifiers_?float(scales[k].step):10000.f);
+                const float amount=std::clamp(.78f+delta*1.6f/range,0.f,1.f);
+                fill=ImGui::GetColorU32(ImLerp(ImVec4(.73f,.32f,.23f,.85f),ImVec4(.41f,.68f,.40f,.85f),amount));
+            }
+            const float zero=fraction(0), result=fraction(tick(p.started ? achieved : current));
+            const bool showChange=p.started && !touched_[index] && change;
+            if (showChange)
+                fill=better ? IM_COL32(105,158,96,128) : IM_COL32(181,88,68,128);
+            if (p.started && (touched_[index] || change))
+                draw->AddRectFilled(pos,{pos.x+w,pos.y+h},(fill & 0xffffff) | (std::abs(result-zero)<.05f?0x60000000:0x26000000),2);
+            draw->AddRectFilled({pos.x+w*std::min(zero,result),pos.y},{pos.x+w*std::max(zero,result),pos.y+h},fill,2);
+            if (showChange) {
+                const float before=fraction(tick(current));
+                const auto band=better ? IM_COL32(133,181,101,255) : IM_COL32(205,105,79,255);
+                draw->AddRectFilled({pos.x+w*std::min(before,result),pos.y},
+                    {pos.x+w*std::max(before,result),pos.y+h},band);
+                const float mark=std::round(pos.x+2+(w-4)*before);
+                draw->AddRectFilled({mark-2,pos.y},{mark+2,pos.y+h},rail);
+                draw->AddRectFilled({mark-1,pos.y},{mark+1,pos.y+h},ink);
+            }
+            if (minTick<0 && !(showChange && tick(current)==0))
+                draw->AddLine({pos.x+w*zero,pos.y},{pos.x+w*zero,pos.y+h},muted);
+            for (auto color:{ImGuiCol_FrameBg,ImGuiCol_FrameBgHovered,ImGuiCol_FrameBgActive})
+                ImGui::PushStyleColor(color,IM_COL32(0,0,0,0));
+            ImGui::PushStyleColor(ImGuiCol_SliderGrab,IM_COL32(0,0,0,0));
+            ImGui::PushStyleColor(ImGuiCol_SliderGrabActive,IM_COL32(0,0,0,0));
+            ImGui::SetNextItemWidth(-1);
+            bool changed=ImGui::SliderInt("##target",&t,minTick,maxTick,"",ImGuiSliderFlags_NoInput);
+            if (ImGui::IsItemHovered() && ImGui::GetIO().MouseWheel!=0) {
+                t=std::clamp(t+(ImGui::GetIO().MouseWheel>0?1:-1),minTick,maxTick);
+                changed=true;
+            }
+            ImGui::PopStyleColor(5);
+            const float marker=pos.x+1+(w-2)*fraction(t);
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                touched_[index]=false;
+                if (modifiers_) wanted_[k]=0; else targets_[k]=0;
+                reset();
+            }
+            if (changed || (ImGui::IsItemActivated() && !touched_[index])) {
+                touched_[index]=true;
+                if (modifiers_) wanted_[k]=scales[k].value(t);
+                else targets_[k]=t*10000;
+                reset();
+            }
+            if (touched_[index]) draw->AddLine({marker,pos.y},{marker,pos.y+h},ImGui::IsItemActive()?ink:amber,2);
+            const auto caption=touched_[index]?format(modifiers_?wanted_[k]:targets_[k]):
+                p.started && change ? "Change "+format(change) : "-";
+            auto size=ImGui::CalcTextSize(caption.c_str());
+            ImVec2 at{pos.x+(w-size.x)*.5f,pos.y+(h-size.y)*.5f};
+            draw->AddText({at.x+1,at.y+1},rail,caption.c_str());
+            draw->AddText(at,ink,caption.c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s: %s    Belt: %s    Plan: %s\nWheel to fine-tune. Right-click to clear.",
+                modifiers_?scales[k].name:names[k],caption.c_str(),format(current).c_str(),p.started?format(achieved).c_str():"-");
+            ImGui::PopID();
+        }
+        if (ImGui::Button("Reset")) { targets_={}; wanted_={}; touched_={}; reset(); }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!p.problem.empty() || !p.capacity ||
+            std::none_of(touched_.begin(),touched_.end(),[](bool v){return v;}));
+        if (ImGui::Button("Calculate")) {
+            search_.cancel();
+            showItem_=false;
+            p.begin(targets_,wanted_,touched_);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!p.problem.empty() || !p.capacity);
+        if (ImGui::Button("Match current belt")) {
+            targets_=belt.totals;
+            wanted_=belt.mods;
+            touched_.fill(true);
+            touched_[9]=targets_[9]!=0;
+            touched_[10]=targets_[10]!=0;
+            reset();
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copy resistances and modifiers. Exposure is a maximum.");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::Combo("##searchQuality",&quality_,
+            "Quick / estimate only\0Thorough / 5 s\0Deep / 30 s\0Unlimited / until solved\0")) reset();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Time limit for refining unmet targets after the quick estimate.\nStop keeps the best belt found.");
+        if (inspected_>=0) {
+            if (p.started) {
+                if (ImGui::SmallButton(compare ? "Show item" : "Show change")) showItem_=compare;
+                ImGui::SameLine();
+            }
+            text(amber,data_->items.at(p.available[inspected_].section).name);
+        }
+        if (ImGui::GetContentRegionAvail().y<16*s) {
+            text(amber,"Defaults: Owned, all types on, no targets, Thorough (5 s)");
+            ImGui::TextWrapped("Drag or scroll to set targets. Right-click to clear. Press Calculate. Exposure is a maximum; other targets are minimums.");
+            ImGui::TextWrapped("Change = Plan minus Belt. Green is better, red is worse.");
+            ImGui::TextWrapped("Gold line: goal. Green meets it, red misses it. No goal: bright band shows the change from your belt (white line).");
+            return;
+        }
+        ImGui::Spacing();
+        text(amber,"Getting started");
+        ImGui::TextWrapped("Defaults: Owned, all types enabled, no targets. Thorough spends up to 5 seconds refining a plan that misses a target.");
+        ImGui::TextWrapped("Drag or scroll to set a minimum (Exposure: maximum). Right-click to clear. Or use Match current belt, then Calculate.");
+        ImGui::Spacing();
+        text(amber,"Reading the results");
+        ImGui::TextWrapped("Change = Plan (suggested) minus Belt (equipped). Green is better, red is worse. Lower Exposure is better.");
+        ImGui::TextWrapped("Gold line: target. The fill shows the plan. Green meets the target, red misses it.");
+        ImGui::TextWrapped("No target: the bright band shows the gain or loss from your belt (white line).");
+    } else {
+        title(heading,s,"Suggested belt");
+        if (!p.problem.empty()) { ImGui::TextWrapped("%s",p.problem.c_str()); return; }
+        if (!p.started) {
+            ImGui::TextWrapped("Choose targets and calculate a combination. Select an artifact to inspect it. Excluding a type affects every copy.");
+        } else {
+            const bool busy=p.running() || search_.busy();
+            if (busy) {
+                char caption[80]{};
+                const bool solving=search_.state==Phase::Solving;
+                if (solving) std::snprintf(caption,sizeof caption,"%d%% gap closed / %.1fs",
+                    int(search_.progress*100),(now-search_.since)/1000.);
+                const char* label=p.running() ? "Quick estimate" : solving ? caption :
+                    search_.state==Phase::Queued ? "Waiting for solver" : "Comparing ties";
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram,IM_COL32(92,119,72,225));
+                ImGui::ProgressBar(p.running()?p.progress():search_.progress,{-5*s,0},"");
+                ImGui::PopStyleColor();
+                const auto top=ImGui::GetItemRectMin(), size=ImGui::GetItemRectSize();
+                const auto extent=ImGui::CalcTextSize(label);
+                ImGui::GetWindowDrawList()->AddText({top.x+(size.x-extent.x)*.5f,top.y+(size.y-extent.y)*.5f},ink,label);
+                if (solving && ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Gap between the best belt and the solver's lower bound,\nrelative to the initial shortfall. Not a time estimate.");
+                ImGui::SameLine();
+                if (ImGui::Button("Stop")) {
+                    search_.cancel();
+                    search_.state=Phase::Stopped;
+                    p.frontier.clear();
+                    p.refining=false;
+                }
+            } else {
+                text(p.best.deficit ? amber : green,p.best.deficit ? "Targets not reached" : "Targets reached");
+            }
+            const char* note=busy ? "Searching" : search_.state==Phase::Stopped ? "Stopped" :
+                search_.state==Phase::Failed ? "Solver unavailable" :
+                search_.state==Phase::Limited ? "Time limit" :
+                p.best.deficit && search_.state==Phase::Optimal ? "Minimum shortfall" :
+                p.best.deficit && p.truncated ? "Estimate" : "";
+            text(muted,number(p.best.slots)+" / "+number(p.capacity)+" slots"+(*note ? std::string("   /   ")+note : ""));
+            for (int i=0;i<p.best.used;i++) {
+                ImGui::PushID(i);
+                row(p.best.picks[i]);
+                ImGui::PopID();
+            }
+            const auto order=p.missing();
+            ImGui::BeginDisabled(busy || order.empty());
+            if (ImGui::Button(("Retrieve missing ("+number(p.best.fetch)+")").c_str()))
+                submit(data_,order,radius_,now);
+            ImGui::EndDisabled();
+            ImGui::TextWrapped("Retrieves only real bag items. Craft and Find are estimates. Arrange your belt manually.");
+        }
+        ImGui::TextWrapped("%s",stash::status().c_str());
+        if (inspected_>=0) {
+            const auto& key=p.available[inspected_].section;
+            text(amber,data_->items.at(key).name+(p.available[inspected_].slots==2 ? "  /  2 slots" : ""));
+            ImGui::BeginChild("recipes");
+            if (auto it=belt.recipes.find(key);it!=belt.recipes.end()) {
+                ImGui::TextWrapped("Transmutator: add one of each ingredient at the indicated anomaly.");
+                for (auto& tip:it->second) ImGui::TextWrapped("%s",tip.c_str());
+            } else text(muted,belt.recipesKnown?"No unlocked transmutator recipe":"Recipe list unavailable");
+            ImGui::EndChild();
+        }
+    }
+}
+
+bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Status& status, notes::Changes& changes, bool showArtifacts) {
+    if (observing) request(now,showArtifacts);
     auto next = read(now);
     if (!loaded_ && status.result.load()==notes::Result::Ready) {
         std::string bytes;
         uint32_t ticket = 0;
         loaded_ = status.initial.read(bytes,ticket) && names_.load(bytes);
+        if (loaded_) dirty_=true;
     }
     if (next!=data_) {
+        search_.cancel();
+        if (!next) plan_={};
         reorder_ = 0;
         review_.reset();
         overrides_.clear();
@@ -1239,6 +1666,14 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
         dirty_ = true;
     }
     if (dirty_ && data_) {
+        if (showArtifacts) {
+            const bool recalculate=plan_.started;
+            search_.cancel();
+            plan_.reset(*data_,radius_,pool_,names_.excludedArtifacts);
+            inspected_=-1;
+            for (auto& t : targets_) t=std::min(t,data_->belt.limit*10000);
+            if (recalculate) plan_.begin(targets_,wanted_,touched_);
+        }
         view_ = filter(*data_,radius_,bag_,left_.filter,right_.filter);
         sort_rows(false);
         sort_rows(true);
@@ -1256,6 +1691,17 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
         if (left_.grouped) group(view_.carried);
         if (right_.grouped) group(view_.stored);
         dirty_ = false;
+    }
+    if (showArtifacts && data_ && plan_.running()) {
+        using Clock=std::chrono::steady_clock;
+        const auto until=Clock::now()+std::chrono::microseconds(900);
+        do {
+            plan_.advance(256);
+        } while (plan_.running() && Clock::now()<until);
+    }
+    if (showArtifacts && data_ && quality_) {
+        search_.seconds=quality_==1 ? 5 : quality_==2 ? 30 : 0;
+        search_.update(plan_,now);
     }
     if (ImGui::IsKeyPressed(ImGuiKey_F24,false)) {
         if (!confirmation().empty()) confirm(false,now);
@@ -1319,7 +1765,8 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
         ImGui::SetCursorPos({x,0});
         ImGui::BeginChild(i==0 ? "pack" : i==1 ? "area" : "stored",{i==2 ? 0.f : column,0},
                           ImGuiChildFlags_AlwaysUseWindowPadding,plain);
-        if (i==1) center(s,heading,status,changes);
+        if (showArtifacts) artifacts(i,s,heading,now,status,changes);
+        else if (i==1) center(s,heading,status,changes);
         else inventory(i==2,s,heading);
         if (i!=1 && drag_.moving && (i==0)==selected_.take) {
             const auto pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();

@@ -14,8 +14,10 @@ public:
     IDirect3DTexture9* texture() const { return texture_; }
     IDirect3DTexture9* glass() const { return glass_; }
     IDirect3DTexture9* frame() const { return frame_; }
+    IDirect3DTexture9* stats() const { return stats_; }
 private:
-    std::unique_ptr<BYTE[]> glassBlocks_, frameBlocks_;
+    std::unique_ptr<BYTE[]> glassBlocks_, frameBlocks_, statBlocks_;
+    IDirect3DTexture9* stats_ = nullptr;
     IDirect3DTexture9 *glass_ = nullptr, *frame_ = nullptr;
     std::unique_ptr<DWORD[]> pixels_;
     IDirect3DTexture9* texture_ = nullptr;

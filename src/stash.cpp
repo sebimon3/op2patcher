@@ -12,6 +12,7 @@
 namespace stash {
 namespace {
 std::atomic<uint64_t> demand{0}, sampled{0}, opened{0};
+std::atomic<bool> inspectBelt{false};
 std::shared_ptr<const Snapshot> latest;
 std::string previous;
 std::mutex guard;
@@ -69,8 +70,21 @@ void check_result(const std::shared_ptr<const Snapshot>& current, uint64_t now) 
             auto it = remaining.find({row.bag,row.section,row.condition});
             if (it!=remaining.end()) it->second -= row.count;
         }
-        bool match = true, equipped = false;
+        bool match = true, equipped = false, belted = false;
         auto allowance = withdrawals;
+        for (const auto& [id,item] : current->belted) {
+            Key key{0,item.first,item.second};
+            auto limit = allowance.find(key);
+            if (limit==allowance.end() || basis->belted.count(id)) continue;
+            if (--limit->second<0) match = false;
+            --remaining.at(key);
+            belted = true;
+        }
+        for (const auto& [id,item] : basis->belted) {
+            if (!allowance.count({0,item.first,item.second})) continue;
+            auto found = current->belted.find(id);
+            if (found==current->belted.end() || found->second!=item) match = false;
+        }
         for (const auto& [id,item] : current->equipped) {
             Key key{0,item.first,item.second};
             auto limit = allowance.find(key);
@@ -104,6 +118,7 @@ void check_result(const std::shared_ptr<const Snapshot>& current, uint64_t now) 
             }
             message = pending ? (reversing ? "Undone " : "Moved ")+std::to_string(units)+"   /   Verified" : "";
             if (pending && equipped) message += " (equipped)";
+            if (pending && belted) message += " (on belt)";
             if (pending && irreversible) message += " (no undo)";
             pending.reset();
             basis.reset();
@@ -168,6 +183,15 @@ bool number(std::string_view text, int& value, int lo, int hi) {
     const auto r = std::from_chars(text.data(),end,value);
     return r.ec==std::errc{} && r.ptr==end && value>=lo && value<=hi;
 }
+bool effects(std::string_view text, Resistances& values) {
+    for (auto& v : values) {
+        auto split = text.find(' ');
+        if (!number(text.substr(0,split),v,-30000000,30000000)) return false;
+        if (split==text.npos) return &v==&values.back();
+        text.remove_prefix(split+1);
+    }
+    return false;
+}
 } // namespace
 
 double Point::distance(const Point& p) const {
@@ -227,10 +251,59 @@ std::shared_ptr<const Snapshot> decode(const char* bytes, size_t length) {
             auto& item = it->second;
             if (item.width || !number(f[2],item.x,0,162) || !number(f[3],item.y,0,80) ||
                 !number(f[4],item.width,1,163-item.x) || !number(f[5],item.height,1,81-item.y)) return {};
-        } else if (f[0]=="E" && n==4) {
+        } else if (f[0]=="B" && n==6) {
+            auto& b = s.belt;
+            if (b.capacity || !number(f[1],b.capacity,1,64) || !number(f[2],b.occupied,0,b.capacity) ||
+                !number(f[3],b.limit,1,200) || !number(f[4],id,0,1) || !effects(f[5],b.totals)) return {};
+            b.exception = id!=0;
+        } else if (f[0]=="C" && n==5) {
+            Artifact a{};
+            if (!number(f[4],a.slots,1,2)) return {};
+            a.section=f[1];
+            const auto item=s.items.find(a.section);
+            if (!s.belt.capacity || item==s.items.end() || item->second.category!=7 ||
+                !effects(f[2],a.values) || s.belt.catalog.size()>=1024) return {};
+            auto fields=f[3];
+            for (auto& v:a.mods) {
+                auto end=fields.data()+fields.size();
+                auto r=std::from_chars(fields.data(),end,v);
+                if (r.ec!=std::errc{} || v < -10000000000LL || v > 10000000000LL) return {};
+                if (&v==&a.mods.back()) { if (r.ptr!=end) return {}; }
+                else {
+                    if (r.ptr==end || *r.ptr!=' ') return {};
+                    fields.remove_prefix(r.ptr-fields.data()+1);
+                }
+            }
+            a.bag=-2;
+            a.count=s.belt.capacity;
+            a.condition=100;
+            a.usable=a.section!="af_invul";
+            if (!s.belt.catalog.emplace(a.section,a).second) return {};
+        } else if (f[0]=="R" && n==3) {
+            if (!s.belt.catalog.count(std::string(f[1])) || f[2].empty()) return {};
+            s.belt.recipes[std::string(f[1])].push_back(translated(f[2]));
+        } else if (f[0]=="K" && n==1) {
+            s.belt.recipesKnown=true;
+        } else if (f[0]=="A" && n==6) {
+            Artifact a;
+            a.section = f[2];
+            auto it = s.items.find(a.section);
+            if (!s.belt.capacity || !number(f[1],a.bag,-1,65534) || (a.bag>0 && !s.positions.count(a.bag)) ||
+                it==s.items.end() || it->second.category!=7 || !number(f[3],a.condition,0,100) ||
+                !number(f[4],a.count,1,a.bag>0 ? 1000000 : 1) || f[5].size()<3 || f[5][1]!=' ' ||
+                !number(f[5].substr(0,1),id,0,1) || !effects(f[5].substr(2),a.values)) return {};
+            a.usable = id!=0;
+            if (auto c=s.belt.catalog.find(a.section); c!=s.belt.catalog.end()) {
+                a.mods=c->second.mods;
+                a.slots=c->second.slots;
+                if (a.bag<0) for (int j=0;j<int(a.mods.size());++j) s.belt.mods[j]+=a.mods[j];
+            }
+            s.belt.items.push_back(std::move(a));
+        } else if ((f[0]=="E" || f[0]=="T") && n==4) {
             int condition;
             if (!number(f[1],id,1,65534) || !identifier(f[2]) || !number(f[3],condition,0,100) ||
-                !s.equipped.emplace(id,std::make_pair(std::string(f[2]),condition)).second) return {};
+                s.equipped.count(id) || s.belted.count(id)) return {};
+            (f[0]=="E" ? s.equipped : s.belted).emplace(id,std::make_pair(std::string(f[2]),condition));
         } else if (f[0]=="I" && n==6) {
             Row r;
             r.section = f[2];
@@ -248,7 +321,9 @@ std::shared_ptr<const Snapshot> decode(const char* bytes, size_t length) {
     return result;
 }
 
-void request(uint64_t now) {
+bool want_artifacts() { return inspectBelt.load(); }
+void request(uint64_t now, bool artifacts) {
+    inspectBelt.store(now && artifacts);
     if (!now) {
         std::lock_guard lock(guard);
         if (phase==Phase::Queued || phase==Phase::Review || phase==Phase::Idle) {

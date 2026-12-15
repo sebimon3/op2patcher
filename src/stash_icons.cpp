@@ -24,7 +24,8 @@ bool verified(BYTE* bytes, DWORD size, const BYTE (&expected)[32]) {
 // Read only the pinned stock DDS entries. Keep the glass sheet and a small
 // block-aligned cutout of the PDA frame; no file access in the draw path.
 void backing(wchar_t* file, wchar_t* suffix, size_t capacity,
-             std::unique_ptr<BYTE[]>& glass, std::unique_ptr<BYTE[]>& frame) {
+             std::unique_ptr<BYTE[]>& glass, std::unique_ptr<BYTE[]>& frame,
+             std::unique_ptr<BYTE[]>& stats, bool equipmentEnabled) {
     constexpr BYTE screenHash[] = {
         0x76,0x40,0x8b,0x0f,0x4e,0x7a,0x01,0x9a,0x59,0x4f,0xcc,0xbc,0xcc,0x21,0x3e,0x2b,
         0x35,0xf5,0x82,0x75,0x7b,0x36,0x55,0x1b,0x1f,0xe2,0xf2,0x2e,0x8b,0xff,0x37,0x83
@@ -53,6 +54,15 @@ void backing(wchar_t* file, wchar_t* suffix, size_t capacity,
     if (read(1019081437,1048704,screenHash)) {
         glass.reset(new(std::nothrow) BYTE[1024*1024]);
         if (glass) std::memcpy(glass.get(),buf.get()+128,1024*1024);
+    }
+    constexpr BYTE inventoryHash[] = {
+        0xc6,0x24,0xd7,0xd7,0x24,0x35,0x9c,0xfd,0x78,0x83,0x9c,0xe0,0x81,0x61,0xf6,0xae,
+        0x35,0x55,0x38,0xb5,0x21,0x65,0x68,0x09,0x19,0x06,0xd6,0x16,0x04,0xfa,0x7f,0xab
+    };
+    if (equipmentEnabled && read(1191362437,2097280,inventoryHash)) {
+        stats.reset(new(std::nothrow) BYTE[128*128]);
+        if (stats) for (int y=0;y<32;++y)
+            std::memcpy(stats.get()+y*512,buf.get()+128+(16+y)*8192+1024*4,512);
     }
     wcscpy_s(suffix,capacity,L"\\gamedata\\textures\\ui\\ui_common.dds");
     if (read(0,2097280,frameHash)) {
@@ -113,7 +123,7 @@ void Icons::prepare(const wchar_t* executable, bool equipmentEnabled) noexcept {
     *name = 0;
     auto* bin = std::wcsrchr(file,L'\\');
     if (!bin || _wcsicmp(bin,L"\\bin") || bin-file>900) return;
-    backing(file,bin,_countof(file)-(bin-file),glassBlocks_,frameBlocks_);
+    backing(file,bin,_countof(file)-(bin-file),glassBlocks_,frameBlocks_,statBlocks_,equipmentEnabled);
     if (!equipmentEnabled) return;
     wcscpy_s(bin,_countof(file)-(bin-file),L"\\gamedata\\textures\\ui\\ui_icon_equipment.dds");
     HANDLE handle = CreateFileW(file,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
@@ -141,6 +151,7 @@ void Icons::upload(IDirect3DDevice9& device, bool showStashes) {
     }
     if (!showStashes || tried_) return;
     tried_ = true;
+    stats_ = upload_blocks(device,statBlocks_.get(),128);
     if (!pixels_) return;
     IDirect3DTexture9* texture{};
     if (FAILED(device.CreateTexture(width,height,1,D3DUSAGE_DYNAMIC,D3DFMT_A8R8G8B8,
@@ -159,6 +170,8 @@ void Icons::upload(IDirect3DDevice9& device, bool showStashes) {
 }
 
 void Icons::close() {
+    if (stats_) stats_->Release();
+    stats_ = nullptr;
     if (glass_) glass_->Release();
     if (frame_) frame_->Release();
     glass_ = frame_ = nullptr;

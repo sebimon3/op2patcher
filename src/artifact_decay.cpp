@@ -182,7 +182,9 @@ void snapshot_stashes(Lua* state, int top, uint64_t now) {
     lua.pushValue(state,top-1);
     const auto command = stash::claim(now);
     if (!command.empty()) lua.pushBytes(state,command.data(),command.size());
-    if (lua.protectedCall(state,command.empty() ? 1 : 2,1,0)!=0 || lua.type(state,-1)!=stringType) {
+    else lua.pushBoolean(state,0);
+    lua.pushBoolean(state,stash::want_artifacts());
+    if (lua.protectedCall(state,3,1,0)!=0 || lua.type(state,-1)!=stringType) {
         stash::completed("",now);
         return stash::publish(nullptr,0,now);
     }

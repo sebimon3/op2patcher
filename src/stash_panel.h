@@ -1,5 +1,6 @@
 #pragma once
 #include "stash.h"
+#include "artifact_search.h"
 #include "stash_icons.h"
 #include "notes_book.h"
 #include "notes_channel.h"
@@ -11,12 +12,25 @@ class Panel {
 public:
     bool observing = false;
     Icons icons;
-    bool draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Status&, notes::Changes&);
+    bool draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Status&, notes::Changes&, bool artifacts=false);
     void close();
     void cancel_drag() { drag_ = {}; dial_ = {}; reorder_ = 0; }
     void alt(bool down);
     bool wheel(long delta);
 private:
+    ArtifactPlan plan_;
+    ArtifactSearch search_;
+    int quality_ = 1;
+    Resistances targets_{};
+    Pool pool_ = Pool::Owned;
+    std::set<std::string> expandedArtifacts_;
+    char artSearch_[96]{};
+    bool modifiers_ = false;
+    bool showItem_ = false;
+    Modifiers wanted_{};
+    std::array<bool,20> touched_{};
+    int inspected_ = -1;
+    void artifacts(int column, float s, ImFont* heading, uint64_t now, const notes::Status&, notes::Changes&);
     struct Selection {
         std::string section;
         bool take = false;

@@ -119,6 +119,12 @@
     "type": "pda_stashes"
   },
   {
+    "id": "pda_artifacts",
+    "name": "PDA Artifacts (experimental)",
+    "description": "Inspect belt resistances and plan artifact combinations. Applies next launch.",
+    "type": "pda_artifacts"
+  },
+  {
     "id": "quickload",
     "name": "Accelerated quickload (experimental)",
     "description": "Speeds up repeated loads on the current level. Applies next launch.",

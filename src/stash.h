@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <string>
@@ -23,6 +24,27 @@ struct Row {
     int bag, condition, count;
     std::string section;
 };
+using Resistances = std::array<int,11>; // ten-thousandths of a percentage point
+// Hundredths of the displayed unit. Large regeneration bonuses exceed
+// 32 bits when stacked. Exposure is a maximum; other targets are minima.
+using Modifiers = std::array<int64_t,9>;
+constexpr int exposure = 7;
+struct Artifact : Row {
+    Resistances values{};
+    bool usable = false;
+    Modifiers mods{};
+    int slots = 1;
+};
+struct Belt {
+    int capacity = 0, occupied = 0, limit = 0;
+    bool exception = false;
+    Resistances totals{};
+    std::vector<Artifact> items; // -1 belt, 0 pack, positive rucksack
+    std::map<std::string,Artifact> catalog;
+    std::map<std::string,std::vector<std::string>> recipes;
+    Modifiers mods{};
+    bool recipesKnown = false;
+};
 struct Snapshot {
     std::string level;
     std::map<int,Point> positions; // zero = actor
@@ -31,11 +53,14 @@ struct Snapshot {
     // Readback only. Slot contents must never enter the transferable rows.
     std::map<int,std::pair<std::string,int>> equipped;
     int weightTenths = -1;
+    Belt belt;
+    std::map<int,std::pair<std::string,int>> belted;
     std::string identity(int id) const;
     double distance(int id) const { return positions.at(0).distance(positions.at(id)); }
 };
 std::shared_ptr<const Snapshot> decode(const char* bytes, size_t length);
-void request(uint64_t now);
+void request(uint64_t now, bool artifacts = false);
+bool want_artifacts();
 bool due(uint64_t now);
 void publish(const char* bytes, size_t length, uint64_t now);
 std::shared_ptr<const Snapshot> read(uint64_t now);

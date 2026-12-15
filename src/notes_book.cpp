@@ -61,7 +61,7 @@ static bool bounded_json(const std::string& bytes) {
 }
 
 std::string StashNames::encode() const {
-    std::string s = "{\n  \"version\": 2,\n  \"rucksacks\": {";
+    std::string s = std::string("{\n  \"version\": ")+(excludedArtifacts.empty()?"2":"3")+",\n  \"rucksacks\": {";
     bool first = true;
     for (const auto& [key,label] : labels) {
         if (!first) s += ',';
@@ -80,6 +80,14 @@ std::string StashNames::encode() const {
     add("order",order);
     add("tags",tags);
     add("targets",targets);
+    if (!excludedArtifacts.empty()) {
+        s += "\n  },\n  \"excludedArtifacts\": [";
+        for (const auto& key : excludedArtifacts) {
+            if (s.back()!='[') s += ',';
+            s += "\n    "+json_quote(key);
+        }
+        return s + "\n  ]\n}\n";
+    }
     return s + "\n  }\n}\n";
 }
 
@@ -91,7 +99,13 @@ bool StashNames::load(const std::string& bytes) {
         !field(root,"rucksacks",JsonValue::Object)) return false;
     StashNames next;
     const auto version = root.find("version")->number;
-    if (version==2 && root.object.size()==5) {
+    if ((version==2 && root.object.size()==5) || (version==3 && root.object.size()==6)) {
+        if (version==3) {
+            if (!field(root,"excludedArtifacts",JsonValue::Array)) return false;
+            for (const auto& v : root.find("excludedArtifacts")->array)
+                if (v.type!=JsonValue::String || v.text.empty() || !valid_text(v.text,192) ||
+                    !next.excludedArtifacts.insert(v.text).second) return false;
+        }
         auto parse = [&](const char* name, auto& values, int limit) {
             if (!field(root,name,JsonValue::Object)) return false;
             for (auto& [key,v] : root.find(name)->object)
