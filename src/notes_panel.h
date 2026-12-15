@@ -4,6 +4,7 @@
 #include "notes_channel.h"
 #include "notes_font.h"
 
+namespace stash { class Icons; }
 namespace notes {
 class Panel {
 public:
@@ -13,7 +14,7 @@ public:
     void key(unsigned scan, bool down, HKL layout, uint64_t now);
     void reset_keys();
     void prepare(uint64_t now);
-    bool draw(const Status& status, Changes& changes);
+    bool draw(const Status& status, Changes& changes, const stash::Icons& skin);
     void flush(Changes& changes);
 private:
     void list(float size);

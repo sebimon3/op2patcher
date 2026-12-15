@@ -115,7 +115,7 @@
   {
     "id": "pda_stashes",
     "name": "PDA Stashes (experimental)",
-    "description": "Browse nearby rucksacks. Drag or double-click to move items in list-mode bags. Applies next launch.",
+    "description": "Organize nearby rucksacks. Use Quick Stash to deposit excess items and restock from list-mode bags. Applies next launch.",
     "type": "pda_stashes"
   },
   {

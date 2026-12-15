@@ -13,7 +13,7 @@ public:
     Icons icons;
     bool draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Status&, notes::Changes&);
     void close();
-    void cancel_drag() { drag_ = {}; dial_ = {}; }
+    void cancel_drag() { drag_ = {}; dial_ = {}; reorder_ = 0; }
     void alt(bool down);
     bool wheel(long delta);
 private:
@@ -62,6 +62,7 @@ private:
         std::set<std::string> expanded;
         Column sort = Column::Item;
         bool reverse = false;
+        bool grouped = false;
         bool scrollTop = false;
     } left_, right_;
     void sort_rows(bool stored);
@@ -71,6 +72,16 @@ private:
     int radius_ = 75, bag_ = 0, amount_ = 1;
     std::map<std::string,int> keep_;
     notes::StashNames names_;
+    int reorder_ = 0;
+    bool save_settings(notes::StashNames, notes::Changes&);
+    int action_ = 0;
+    char quickSearch_[96]{};
+    bool extras_ = false, skip_ = false, useTags_ = true;
+    bool changesOnly_ = false;
+    std::set<std::string> skipped_;
+    std::map<std::string,int> overrides_;
+    std::shared_ptr<const Snapshot> review_;
+    void quick(float, const notes::Status&, notes::Changes&);
     char name_[97]{};
     uint32_t ticket_ = 0;
     bool full_ = false;

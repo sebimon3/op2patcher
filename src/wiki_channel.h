@@ -5,10 +5,13 @@
 #include <cstring>
 
 namespace wiki {
-inline constexpr int width = 1152, height = 720;
-inline constexpr uint32_t version = 2;
+// CEF input and layout use DIPs; only the shared bitmap uses physical pixels.
+inline constexpr int viewWidth = 1280, viewHeight = 640;
+inline constexpr float pixelRatio = 1.5f;
+inline constexpr int width = int(viewWidth * pixelRatio), height = int(viewHeight * pixelRatio);
+inline constexpr uint32_t version = 3;
 inline constexpr char home[] = "https://op-2.fandom.com/";
-enum class Action : uint32_t { Move, Down, Up, Wheel, Back, Forward, Home, Reload, Zoom, Key, Text };
+enum class Action : uint32_t { Move, Down, Up, Wheel, Back, Forward, Home, Reload, Zoom, Key, Text, Search };
 struct Event {
     Action action;
     int x = 0, y = 0, value = 0, modifiers = 0;

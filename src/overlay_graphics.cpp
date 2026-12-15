@@ -104,6 +104,21 @@ bool Graphics::draw_wiki(IDirect3DDevice9& device, const Frame& frame, uint64_t 
     prepare_frame(frame);
     ImGui::GetIO().MouseDrawCursor = false;
     ImGui::NewFrame();
+    auto& skin = stashes.icons;
+    skin.upload(device,false);
+    const wiki::Layout l(float(frame.width),float(frame.height));
+    const float w = l.w-2*l.inset(), h = l.bottom()-l.header();
+    ImGui::SetNextWindowPos({l.inset(),l.header()});
+    ImGui::SetNextWindowSize({w,h});
+    ImGui::PushStyleColor(ImGuiCol_WindowBg,IM_COL32(23,23,24,255));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding,0.f);
+    ImGui::Begin("##WikiGlass",nullptr,ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
+    skin.background(w,h);
+    skin.pane(0,w,h,l.pad()*1.5f);
+    ImGui::End();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
     reader.display(device, float(frame.width), float(frame.height), offer);
     ImGui::Render();
     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
@@ -121,9 +136,9 @@ bool Graphics::draw_notes(IDirect3DDevice9& device, const Frame& frame, uint64_t
     io.MouseDrawCursor = false;
     io.AddMousePosEvent(cursor.x*frame.width/1024, cursor.y*frame.height/768);
     ImGui::NewFrame();
-    if (showStashes) stashes.icons.upload(device);
+    stashes.icons.upload(device,showStashes);
     const bool keep = showStashes ? stashes.draw(now,notebook.face,notebook.heading,status.stashNames,requests.stashNames)
-                                  : notebook.draw(status.notebook, requests.notebook);
+                                  : notebook.draw(status.notebook, requests.notebook,stashes.icons);
     ImGui::Render();
     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
     return keep;

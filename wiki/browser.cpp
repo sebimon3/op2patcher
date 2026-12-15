@@ -37,32 +37,33 @@ constexpr char readerLayout[] = R"js((()=>{
       .featured-video-player-container, #featured-video__player-container,
       .page-side-tools, .page-header__actions, .wikia-bar, #WikiaBar,
       #top_leaderboard, #top_boxad, .notifications-placeholder {display:none!important}
-      body {margin:0!important;padding:40px 0 0!important}
+      body {margin:0!important;padding:0!important}
       [data-op2-wrap] > :not([data-op2-wrap],[data-op2-page],#op2-search,#op2-image) {display:none!important}
       [data-op2-wrap]:not(body) {display:block!important;position:static!important;
         margin:0!important;padding:0!important;width:100%!important;max-width:none!important;
         min-height:0!important;height:auto!important;transform:none!important}
-      [data-op2-page] {display:block!important;margin:0!important;min-height:calc(100vh - 40px)!important}
+      [data-op2-page] {display:block!important;margin:0!important;min-height:100vh!important}
       [data-op2-page] > :not(.page__main) {display:none!important}
       .page__main {width:auto!important;max-width:none!important;margin:0!important}
-      #op2-search {position:fixed;left:0;top:0;width:100%;height:40px;z-index:100000;
-        background:#1b201d;display:flex;align-items:center;justify-content:center;gap:12px;
+      #op2-search[hidden] {display:none!important}
+      #op2-search {position:fixed;left:50%;transform:translateX(-50%);top:0;width:min(560px,96%);height:44px;z-index:100000;
+        background:#1b1b1dfc;display:flex;align-items:center;justify-content:center;gap:6px;
         color:#dfbc76;font:bold 16px Arial;box-shadow:0 2px 6px #0007}
-      #op2-search input {width:50%;height:29px;font:16px Arial;padding:0 10px;
-        border:1px solid #878b72;border-radius:4px;background:#faf6e9;color:#20221f}
-      #op2-search button, #op2-image button {font:bold 15px Arial;color:#f5deb3;background:#41483c;
+      #op2-search input {width:68%;height:29px;font:16px Arial;padding:0 10px;
+        border:1px solid #898369;border-radius:2px;background:#272729;color:#f4eedc}
+      #op2-search button, #op2-image button {font:bold 15px Arial;color:#efb12a;background:#383735;
         border:1px solid #999578;padding:4px 16px;border-radius:4px;cursor:pointer}
       #op2-image {position:fixed;inset:0;margin:0;padding:0;border:none;width:100%;height:100%;
         max-width:none;max-height:none;background:#101411f5;color:#dfbc76;overflow:hidden}
       #op2-image header {height:40px;display:flex;align-items:center;gap:12px;padding:0 12px;
-        background:#1b201d;font:bold 16px Arial}
+        background:#1b1b1d;font:bold 16px Arial}
       #op2-image span {flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       #op2-image div {height:calc(100% - 40px);overflow:hidden;touch-action:none}
       #op2-image img, #op2-image iframe {display:block;width:100%;height:100%;max-width:none;border:0;object-fit:contain;user-select:none}
       .op2-play {display:block;width:100%;height:100%;min-height:90px;background:#1b201d;color:#dfbc76;
         border:1px solid #999578;cursor:pointer;font:bold 18px Arial}
       .op2-play:hover {background:#41483c}
-      html {scroll-padding-top:42px}
+      html {scroll-padding-top:4px}
     `;
     document.head.append(style);
     const page=document.querySelector('.page__main')?.closest('.page') || document.querySelector('.page__main');
@@ -74,7 +75,15 @@ constexpr char readerLayout[] = R"js((()=>{
     const form=document.createElement('form');
     form.id='op2-search';
     form.action='https://op-2.fandom.com/wiki/Special:Search';
-    form.innerHTML='OP-2 WIKI <input name="query" placeholder="Search this wiki" maxlength="160" autocomplete="off" required><button>Search</button>';
+    form.hidden=true;
+    form.innerHTML='<input name="query" placeholder="Search OP-2 Wiki" aria-label="Search OP-2 Wiki" maxlength="160" autocomplete="off" required><button>Search</button><button type="button" aria-label="Close">×</button>';
+    form.lastElementChild.onclick=()=>form.hidden=true;
+    window.addEventListener('op2-search-toggle',()=>{
+        if(document.getElementById('op2-image')) return;
+        form.hidden=!form.hidden;
+        if(!form.hidden) {form.firstElementChild.focus();form.firstElementChild.select()}
+    });
+    document.addEventListener('pointerdown',e=>{if(!form.contains(e.target)) form.hidden=true},true);
     document.body.append(form);
 
     // Gallery thumbnails identify a Fandom file, not a YouTube video.
@@ -252,7 +261,12 @@ public:
     CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
     CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
     CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
-    void GetViewRect(Browser, CefRect& rect) override { rect = CefRect(0, 0, width, height); }
+    void GetViewRect(Browser, CefRect& rect) override { rect = CefRect(0, 0, viewWidth, viewHeight); }
+    bool GetScreenInfo(Browser, CefScreenInfo& info) override {
+        info.device_scale_factor = pixelRatio;
+        info.rect = info.available_rect = CefRect(0, 0, viewWidth, viewHeight);
+        return true;
+    }
     void OnPaint(Browser, PaintElementType type, const RectList&, const void* src, int w, int h) override {
         if (hidden_ || type != PET_VIEW || w != width || h != height || !src) return;
         if (page_.copying.exchange(1)) {
@@ -421,6 +435,11 @@ private:
         case Action::Forward: browser_->GoForward(); break;
         case Action::Reload: browser_->Reload(); break;
         case Action::Home: browser_->GetMainFrame()->LoadURL(home); break;
+        case Action::Search: {
+            auto frame = browser_->GetMainFrame();
+            frame->ExecuteJavaScript("window.dispatchEvent(new Event('op2-search-toggle'))", frame->GetURL(), 0);
+            break;
+        }
         case Action::Zoom: host->SetZoomLevel(std::clamp(host->GetZoomLevel() + ev.value * .5, -3., 4.)); break;
         case Action::Key:
         case Action::Text: {

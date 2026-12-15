@@ -26,11 +26,12 @@ int units = 0;
 using Counts = std::map<Key,int>;
 using Boxes = std::map<Key,std::vector<int>>;
 struct Record : Entry {
-    Counts after;
+Counts after;
     Boxes beforeBoxes, afterBoxes;
 };
 std::vector<std::shared_ptr<Record>> journal;
 std::shared_ptr<Record> pending;
+Counts withdrawals;
 bool reversing = false;
 
 Boxes boxes(const Snapshot& data, const Counts& keys) {
@@ -65,7 +66,21 @@ void check_result(const std::shared_ptr<const Snapshot>& current, uint64_t now) 
             auto it = remaining.find({row.bag,row.section,row.condition});
             if (it!=remaining.end()) it->second -= row.count;
         }
-        bool match = true;
+        bool match = true, equipped = false;
+        auto allowance = withdrawals;
+        for (const auto& [id,item] : current->equipped) {
+            Key key{0,item.first,item.second};
+            auto limit = allowance.find(key);
+            if (limit==allowance.end() || basis->equipped.count(id)) continue;
+            if (--limit->second<0) match = false;
+            --remaining.at(key);
+            equipped = true;
+        }
+        for (const auto& [id,item] : basis->equipped) {
+            if (!allowance.count({0,item.first,item.second})) continue;
+            auto found = current->equipped.find(id);
+            if (found==current->equipped.end() || found->second!=item) match = false;
+        }
         for (auto& [key,count] : remaining) {
             auto id = std::get<0>(key);
             if (count || !current->positions.count(id) ||
@@ -83,6 +98,7 @@ void check_result(const std::shared_ptr<const Snapshot>& current, uint64_t now) 
                 if (journal.size()>50) journal.erase(journal.begin());
             }
             message = pending ? (reversing ? "Undone " : "Moved ")+std::to_string(units)+"   /   Verified" : "";
+            if (pending && equipped) message += " (equipped)";
             pending.reset();
             basis.reset();
             return;
@@ -192,6 +208,10 @@ std::shared_ptr<const Snapshot> decode(const char* bytes, size_t length) {
         } else if (f[0]=="S" && n==5) {
             if (!identifier(f[1]) || !number(f[2],cat,1,9) || !number(f[3],unit,1,100000) ||
                 f[4].empty() || !s.items.emplace(std::string(f[1]),Item{translated(f[4]),cat,unit}).second) return {};
+        } else if (f[0]=="D" && n==3) {
+            auto it = s.items.find(std::string(f[1]));
+            if (it==s.items.end() || !it->second.description.empty() || f[2].empty() || f[2].size()>480) return {};
+            it->second.description = translated(f[2]);
         } else if (f[0]=="M" && n==3) {
             auto it = s.items.find(std::string(f[1]));
             if (it==s.items.end() || it->second.grams!=-1 || !number(f[2],it->second.grams,0,100000000)) return {};
@@ -201,6 +221,10 @@ std::shared_ptr<const Snapshot> decode(const char* bytes, size_t length) {
             auto& item = it->second;
             if (item.width || !number(f[2],item.x,0,162) || !number(f[3],item.y,0,80) ||
                 !number(f[4],item.width,1,163-item.x) || !number(f[5],item.height,1,81-item.y)) return {};
+        } else if (f[0]=="E" && n==4) {
+            int condition;
+            if (!number(f[1],id,1,65534) || !identifier(f[2]) || !number(f[3],condition,0,100) ||
+                !s.equipped.emplace(id,std::make_pair(std::string(f[2]),condition)).second) return {};
         } else if (f[0]=="I" && n==6) {
             Row r;
             r.section = f[2];
@@ -364,6 +388,7 @@ static bool queue(const std::shared_ptr<const Snapshot>& data, const Order& orde
     message = "Inventory changed or invalid amount";
     if (!data || data!=read(now) || order.empty() || radius<5 || radius>150) return false;
     expected.clear();
+    withdrawals.clear();
     command = std::to_string(radius)+"\n";
     const int destination = order.front().destination;
     if (destination) {
@@ -375,14 +400,19 @@ static bool queue(const std::shared_ptr<const Snapshot>& data, const Order& orde
         command += (undoing ? "back " : "to ")+std::to_string(destination)+"\n";
     }
     units = 0;
+    std::map<std::string,bool> directions;
     for (auto& m : order) {
         if (!m.bag || m.bag==destination || m.destination!=destination ||
             !data->positions.count(m.bag) || data->distance(m.bag)>radius ||
             !data->items.count(m.section) || !identifier(m.section) || m.count<=0 ||
-            m.count>1000000-units || m.take!=order.front().take) return false;
+            m.count>1000000-units || (destination && !m.take)) return false;
+        // A combined restock/deposit may never use newly received stock as a source.
+        if (directions.emplace(m.section,m.take).first->second!=m.take) return false;
         units += m.count;
         int delta = (m.take && !(destination && undoing)) ? m.count : -m.count;
         expected[{destination,m.section,m.condition}] += delta;
+        if (!destination && m.take && data->items.at(m.section).unit==1)
+            withdrawals[{0,m.section,m.condition}] += m.count;
         if (destination) expected.try_emplace({0,m.section,m.condition},0);
         expected[{m.bag,m.section,m.condition}] -= delta;
         command += std::to_string(m.bag)+" "+m.section+" "+std::to_string(m.condition)+" "+

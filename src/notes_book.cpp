@@ -61,29 +61,54 @@ static bool bounded_json(const std::string& bytes) {
 }
 
 std::string StashNames::encode() const {
-    std::string s = "{\n  \"version\": 1,\n  \"rucksacks\": {";
+    std::string s = "{\n  \"version\": 2,\n  \"rucksacks\": {";
     bool first = true;
     for (const auto& [key,label] : labels) {
         if (!first) s += ',';
         first = false;
         s += "\n    " + json_quote(key) + ": " + json_quote(label);
     }
+    auto add = [&](const char* name, const auto& values) {
+        s += "\n  },\n  " + json_quote(name) + ": {";
+        bool comma = false;
+        for (auto& [key,value] : values) {
+            if (comma) s += ',';
+            s += "\n    "+json_quote(key)+": "+std::to_string(value);
+            comma = true;
+        }
+    };
+    add("order",order);
+    add("tags",tags);
+    add("targets",targets);
     return s + "\n  }\n}\n";
 }
 
 bool StashNames::load(const std::string& bytes) {
     JsonValue root;
     std::string error;
-    if (!bounded_json(bytes) || !json_parse(bytes,root,error) || root.object.size()!=2 ||
-        !field(root,"version",JsonValue::Number) || root.find("version")->number!=1 ||
+    if (!bounded_json(bytes) || !json_parse(bytes,root,error) ||
+        !field(root,"version",JsonValue::Number) ||
         !field(root,"rucksacks",JsonValue::Object)) return false;
     StashNames next;
+    const auto version = root.find("version")->number;
+    if (version==2 && root.object.size()==5) {
+        auto parse = [&](const char* name, auto& values, int limit) {
+            if (!field(root,name,JsonValue::Object)) return false;
+            for (auto& [key,v] : root.find(name)->object)
+                if (key.empty() || !valid_text(key,192) || v.type!=JsonValue::Number ||
+                    !(v.number>=0 && v.number<=limit) || int(v.number)!=v.number ||
+                    !values.emplace(key,int(v.number)).second) return false;
+            return true;
+        };
+        if (!parse("order",next.order,1000000) || !parse("tags",next.tags,511) ||
+            !parse("targets",next.targets,1000000)) return false;
+    } else if (version!=1 || root.object.size()!=2) return false;
     for (auto& [key,value] : root.find("rucksacks")->object) {
         if (key.empty() || !valid_text(key,192) || value.type!=JsonValue::String ||
             value.text.empty() || !valid_text(value.text,96) ||
             !next.labels.emplace(key,value.text).second) return false;
     }
-    labels.swap(next.labels);
+    *this = std::move(next);
     return true;
 }
 

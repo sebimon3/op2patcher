@@ -17,6 +17,7 @@ struct Item {
     int category, unit;
     int x = 0, y = 0, width = 0, height = 0;
     int grams = -1; // Per item, or per full ammunition box.
+    std::string description;
 };
 struct Row {
     int bag, condition, count;
@@ -27,6 +28,8 @@ struct Snapshot {
     std::map<int,Point> positions; // zero = actor
     std::map<std::string,Item> items;
     std::vector<Row> rows;
+    // Readback only. Slot contents must never enter the transferable rows.
+    std::map<int,std::pair<std::string,int>> equipped;
     int weightTenths = -1;
     std::string identity(int id) const;
     double distance(int id) const { return positions.at(0).distance(positions.at(id)); }

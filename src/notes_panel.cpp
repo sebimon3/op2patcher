@@ -1,4 +1,5 @@
 #include "notes_panel.h"
+#include "stash_icons.h"
 #include "imgui_internal.h"
 #include <algorithm>
 #include <cmath>
@@ -8,9 +9,9 @@ namespace notes {
 namespace {
 constexpr ImU32 amber = IM_COL32(246,184,63,255), ink = IM_COL32(222,224,205,255);
 constexpr ImU32 muted = IM_COL32(167,178,162,255), green = IM_COL32(172,201,125,255);
-constexpr ImU32 rule = IM_COL32(66,75,64,255), selected = IM_COL32(53,58,43,255);
-constexpr ImU32 paper = IM_COL32(26,33,30,255), rail = IM_COL32(20,27,24,255);
-constexpr ImU32 hover = IM_COL32(45,55,47,255);
+constexpr ImU32 rule = IM_COL32(72,73,68,255), selected = IM_COL32(67,63,45,255);
+constexpr ImU32 paper = IM_COL32(12,12,14,54), rail = IM_COL32(23,23,24,255);
+constexpr ImU32 hover = IM_COL32(51,52,49,255);
 constexpr auto plain = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove |
                        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoScrollWithMouse;
 
@@ -193,7 +194,7 @@ void Panel::list(float s) {
     ImGui::PushFont(heading,s);
     text(amber,"FIELD NOTES");
     ImGui::PopFont();
-    ImGui::SameLine(w-5*s);
+    ImGui::SameLine(ImGui::GetCursorPosX()+w-6*s);
     ImGui::BeginDisabled(book_.entries.size()>=Book::maxNotes);
     if (button("+ New note",6*s)) {
         archived_ = false;
@@ -224,16 +225,17 @@ void Panel::list(float s) {
             ImGui::PushID(n.id);
             const auto pos = ImGui::GetCursorScreenPos();
             const float width = ImGui::GetContentRegionAvail().x;
-            if (ImGui::InvisibleButton("row",{width,3*s})) select(n.id);
+            const float row = std::round(2.45f*s);
+            if (ImGui::InvisibleButton("row",{width,row})) select(n.id);
             const bool active = n.id==book_.selected;
             auto* d = ImGui::GetWindowDrawList();
-            const ImVec2 end{pos.x+width,pos.y+3*s};
+            const ImVec2 end{pos.x+width,pos.y+row};
             d->PushClipRect(pos,end,true);
             if (active || ImGui::IsItemHovered()) d->AddRectFilled(pos,end,active ? selected : hover);
             if (active) d->AddRectFilled(pos,{pos.x+3,end.y},amber);
             const auto preview = n.tasks.empty() ? n.body.substr(0,n.body.find('\n')) : summary(n);
-            d->AddText({pos.x+.5f*s,pos.y+.3f*s},active ? amber : ink,n.title.empty() ? "Untitled" : n.title.c_str());
-            d->AddText(nullptr,s*.85f,{pos.x+.5f*s,pos.y+1.6f*s},muted,preview.c_str());
+            d->AddText({pos.x+.5f*s,pos.y+.14f*s},active ? amber : ink,n.title.empty() ? "Untitled" : n.title.c_str());
+            d->AddText(nullptr,std::round(s*.9f),{pos.x+.5f*s,pos.y+1.32f*s},muted,preview.c_str());
             d->PopClipRect();
             ImGui::PopID();
         }
@@ -357,7 +359,7 @@ void Panel::editor(Note& n, float s) {
     ImGui::PopID();
 }
 
-bool Panel::draw(const Status& status, Changes& changes) {
+bool Panel::draw(const Status& status, Changes& changes, const stash::Icons& skin) {
     PasteGuard paste;
     auto result = status.result.load();
     if (snapshot_.empty() && result==Result::Ready) {
@@ -370,22 +372,22 @@ bool Panel::draw(const Status& status, Changes& changes) {
     }
     changed_ = edited_ = immediate_ = false;
     const auto display = ImGui::GetIO().DisplaySize;
-    const float s = std::max(12.f,std::round(std::min(display.y/39,display.x/62)));
+    const float s = std::max(12.f,std::round(std::min(display.y/47,display.x/72)));
     const float w = display.x*960/1024, h = display.y*637/768;
-    const float left = std::max(w*.262f,15.5f*s);
+    const float left = std::round(std::max(w*.25f,15.5f*s));
     const auto saved = ImGui::GetStyle();
     auto& style = ImGui::GetStyle();
-    for (auto [idx,color] : {std::pair{ImGuiCol_WindowBg,paper},{ImGuiCol_ChildBg,paper},
+    for (auto [idx,color] : {std::pair{ImGuiCol_WindowBg,rail},{ImGuiCol_ChildBg,IM_COL32(0,0,0,0)},
          {ImGuiCol_Text,ink},{ImGuiCol_TextDisabled,muted},{ImGuiCol_CheckMark,green},
-         {ImGuiCol_Separator,rule},{ImGuiCol_Border,rule},{ImGuiCol_FrameBg,IM_COL32(33,42,37,255)},
+         {ImGuiCol_Separator,rule},{ImGuiCol_Border,rule},{ImGuiCol_FrameBg,IM_COL32(40,40,41,185)},
          {ImGuiCol_FrameBgHovered,hover},{ImGuiCol_FrameBgActive,hover},{ImGuiCol_Button,hover},
          {ImGuiCol_ButtonHovered,rule},{ImGuiCol_ButtonActive,selected},{ImGuiCol_TextSelectedBg,IM_COL32(133,105,47,230)},
          {ImGuiCol_ScrollbarBg,rail},{ImGuiCol_ScrollbarGrab,rule},{ImGuiCol_ScrollbarGrabHovered,muted},
          {ImGuiCol_ScrollbarGrabActive,amber}})
         style.Colors[idx] = ImGui::ColorConvertU32ToFloat4(color);
-    style.WindowPadding = {s,s};
-    style.ItemSpacing = {.4f*s,.38f*s};
-    style.FramePadding = {.32f*s,.24f*s};
+    style.WindowPadding = {std::round(.75f*s),std::round(.72f*s)};
+    style.ItemSpacing = {std::round(.32f*s),std::round(.21f*s)};
+    style.FramePadding = {std::round(.32f*s),std::round(.16f*s)};
     style.ScrollbarSize = .6f*s;
     style.WindowBorderSize = 0;
     ImGui::PushFont(face,s);
@@ -394,16 +396,17 @@ bool Panel::draw(const Status& status, Changes& changes) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
     ImGui::Begin("##FieldNotes",nullptr,plain);
     ImGui::PopStyleVar();
+    skin.background(w,h);
     bool keep = true;
     if (snapshot_.empty()) {
         text(amber,result==Result::Waiting ? "Opening notes..." :
              "Unable to read notes.json. Check the file and notes.json.bak beside the launcher.");
     } else {
-        ImGui::PushStyleColor(ImGuiCol_ChildBg,rail);
+        skin.pane(0,left,h,s);
+        skin.pane(left,w-left,h,s);
         ImGui::BeginChild("rail",{left,0},ImGuiChildFlags_AlwaysUseWindowPadding,plain);
         list(s);
         ImGui::EndChild();
-        ImGui::PopStyleColor();
         ImGui::SameLine(0,0);
         ImGui::BeginChild("sheet",{0,0},ImGuiChildFlags_AlwaysUseWindowPadding,plain);
         ImGui::BeginChild("note",{0,-2*s},0,plain);

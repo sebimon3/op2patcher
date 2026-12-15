@@ -662,12 +662,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const o
     runtime.status = status;
     runtime.requests = reinterpret_cast<overlay::Requests*>(request->requests);
     runtime.input = overlay_input::Gate(status->hotkey);
-    if (request->observeStashes) {
+    if (request->wikiSlot) {
         wchar_t exe[1024];
         auto count = GetModuleFileNameW(nullptr,exe,_countof(exe));
-        if (count && count<_countof(exe)) runtime.graphics.stashes.icons.prepare(exe);
-    }
-    if (request->wikiSlot) {
+        if (count && count<_countof(exe)) runtime.graphics.stashes.icons.prepare(exe,request->observeStashes!=0);
         wikiGame = request->wikiGame;
         wikiEngine = request->engine;
         if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(request->wikiSlot),

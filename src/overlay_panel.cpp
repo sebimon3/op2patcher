@@ -221,7 +221,7 @@ void Panel::draw_pda(bool busy) {
     draw_startup_checkbox(busy, PdaNotes, "PDA Notes");
     text_wrapped("Notes and checklists are shared across saves in notes.json beside the launcher.");
     draw_startup_checkbox(busy, PdaStashes, "PDA Stashes (experimental)");
-    text_wrapped("Search nearby rucksacks and move items between list-mode bags and your pack. Names are saved in stashes.json.");
+    text_wrapped("Search nearby rucksacks. Quick Stash deposits excess items and restocks from list-mode bags. Names, order, tags and pack targets are saved in stashes.json.");
 }
 
 void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {

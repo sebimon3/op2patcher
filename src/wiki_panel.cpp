@@ -5,13 +5,12 @@
 namespace wiki {
 namespace {
 constexpr Action controls[] = {Action::Back, Action::Forward, Action::Home,
-                               Action::Reload, Action::Zoom, Action::Zoom};
-constexpr const char* labels[] = {"Back", "Forward", "Home", "Reload", "-", "+"};
+                               Action::Reload, Action::Zoom, Action::Zoom, Action::Search};
+constexpr const char* labels[] = {"Back", "Forward", "Home", "Reload", "-", "+", "Search Wiki"};
 constexpr auto amber = IM_COL32(239, 177, 42, 255);
-constexpr auto panel = IM_COL32(25, 30, 28, 255);
 
 void label(float x, float y, float w, float h, const char* text, ImU32 color) {
-    const auto size = std::clamp(h * .53f, 12.f, 26.f);
+    const auto size = std::round(std::clamp(h * .46f, 12.f, 42.f));
     auto* font = ImGui::GetFont();
     const auto ext = font->CalcTextSizeA(size, FLT_MAX, 0, text);
     ImGui::GetForegroundDrawList()->AddText(font, size,
@@ -68,25 +67,23 @@ void Panel::display(IDirect3DDevice9& device, float w, float h, const Offer& off
     const auto bar = l.bar(), y = l.header();
     const float px = cursor.x*w/1024, py = cursor.y*h/768;
     draw->PushClipRect({l.inset(),y},{w-l.inset(),l.bottom()},true);
-    draw->AddRectFilled({l.inset(),y},{w-l.inset(),l.bottom()},panel);
     const int hover = l.hit(px,py);
-    for (int i=0; i<6; ++i) {
+    for (int i=0; i<7; ++i) {
         const auto x = l.control(i);
-        if (i == hover) draw->AddRectFilled({x,y},{x+l.button(),l.top},IM_COL32(68,77,64,255),4);
-        label(x,y,l.button(),bar,labels[i],i == hover ? IM_COL32_WHITE : amber);
-        if (i < 3 || i == 4)
-            draw->AddLine({x+l.button(),y+bar*.3f},{x+l.button(),y+bar*.7f},IM_COL32(83,88,81,255));
+        draw->AddRectFilled({x+2,y+bar*.18f},{x+l.span(i)-2,l.top-bar*.12f},
+            i == hover ? IM_COL32(76,73,62,255) : IM_COL32(54,54,51,195),2);
+        label(x,y+bar*.03f,l.span(i),bar,labels[i],i == hover ? IM_COL32_WHITE : amber);
     }
     const auto right = w - l.left;
     const bool mapped = connect(offer);
     const int code = mapped ? page_->response.load() : 0;
     const bool image = mapped && upload(device);
     if (image && code >= 0 && code < 400) {
-        draw->AddImage(reinterpret_cast<ImTextureID>(texture_), {l.left,l.top}, {right,l.top+height*l.scale});
+        draw->AddImage(reinterpret_cast<ImTextureID>(texture_), {l.left,l.top}, {right,l.top+viewHeight*l.scale});
     } else {
         char message[100] = "Opening Wiki...";
         if (offer.state == State::Failed || (offer.state == State::Ready && !mapped))
-            strcpy_s(message,"Browser unavailable. Switch tabs and try again.");
+            strcpy_s(message,"Browser unavailable. Check the matching Wiki add-on and reopen.");
         else if (code < 0 || code >= 400)
             sprintf_s(message,"Wiki unavailable (%d). Try Reload or Home.",code);
         else if (mapped && !image) strcpy_s(message,"Waiting for browser image...");
@@ -101,7 +98,7 @@ bool Panel::mouse(unsigned offset, int data) {
     const float px = cursor.x*l.w/1024, py = cursor.y*l.h/768;
     const int x = int(std::floor((px-l.left)/l.scale));
     const int y = int(std::floor((py-l.top)/l.scale));
-    const bool outside = x<0 || y<0 || x>=width || y>=height;
+    const bool outside = x<0 || y<0 || x>=viewWidth || y>=viewHeight;
     if (offset == 0 || offset == 4) return send({Action::Move,x,y,outside,down_ ? 16 : 0});
     if (offset == 8 && !outside) return send({Action::Wheel,x,y,data});
     if (offset != 12) return true;

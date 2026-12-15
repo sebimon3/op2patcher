@@ -32,21 +32,24 @@ struct Cursor {
 struct Layout {
     float w, h, left, top, scale;
     Layout(float w, float h) : w(w), h(h) {
-        scale = std::min((w - 2*inset()) / width, (bottom() - header() - bar()) / height);
-        left = (w - scale * width) / 2;
+        scale = std::min((w - 2*(inset()+pad())) / viewWidth, (bottom() - header() - bar()-pad()) / viewHeight);
+        left = (w - scale * viewWidth) / 2;
         top = header() + bar();
     }
     float inset() const { return w * 32 / 1024; }
     float header() const { return h * 85 / 768; }
     float bottom() const { return h * 722 / 768; }
-    float bar() const { return h * 28 / 768; }
-    float button() const { return std::min(w * .105f, h * .085f); }
+    float pad() const { return h / 80; }
+    float bar() const { return h * 32 / 768; }
+    float button() const { return std::min(w * .083f, h * .099f); }
+    float span(int i) const { return i == 6 ? 2*button() : button(); }
     float control(int i) const {
+        if (i == 6) return w/2 - button();
         return i < 4 ? left + i*button() : w - left - (6-i)*button();
     }
     int hit(float x, float y) const {
         if (y >= header() && y < top)
-            for (int i=0;i<6;++i) if (x >= control(i) && x < control(i)+button()) return i;
+            for (int i=0;i<7;++i) if (x >= control(i) && x < control(i)+span(i)) return i;
         return -1;
     }
 };

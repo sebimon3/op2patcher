@@ -7,6 +7,7 @@
 namespace notes {
 struct StashNames {
     std::map<std::string,std::string> labels;
+    std::map<std::string,int> order, tags, targets;
     std::string encode() const;
     bool load(const std::string& bytes);
 };

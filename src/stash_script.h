@@ -5,7 +5,7 @@ namespace stash {
 // binder, object handle, iterator or reference into the storage registry.
 inline constexpr char observer[] = R"lua(
 local key = ...
-local previous, owners
+local previous, owners, display
 -- The list UI can split an object into several records or change global
 -- playback state. Only accept deposits that have a one-record representation.
 local function deposit_check(obj,section,cat)
@@ -229,6 +229,10 @@ local function snapshot(binder,command)
     local elector = rawget(_G,"safe_ItemElector").GetItemElectorClass()
     local ini = system_ini()
     local lines, info = {}, {}
+    -- Retain only display strings from the preceding sample of this actor.
+    -- Always re-read quantities, categories and box sizes for transfer checks.
+    local prior = owners and owners[0] == binder and display
+    local current = {}
     local bags, carried = {}, {}
     local function add(...)
         assert(#lines < 33000)
@@ -239,29 +243,58 @@ local function snapshot(binder,command)
     end
     local function item(id, section, cat, condition, count)
         if not info[section] then
-            local label, box = section, 1
             local function grid(field)
                 return ini:line_exist(section,field) and ini:r_u32(section,field)
             end
-            if ini:section_exist(section) then
-                if ini:line_exist(section,"inv_name") then
+            local box = 1
+            if (cat == 2 or cat == 3) and ini:section_exist(section) then
+                box = grid("box_size") or 1
+            end
+            info[section] = {cat=cat,unit=box}
+            local cached = prior and prior[section]
+            if cached and cached.cat == cat and cached.unit == box then
+                current[section] = cached
+                for i=1,#cached do
+                    assert(#lines < 33000)
+                    lines[#lines+1] = cached[i]
+                end
+            else
+                local start = #lines
+                local label = section
+                local exists = ini:section_exist(section)
+                if exists and ini:line_exist(section,"inv_name") then
                     label = game.translate_string(ini:r_string(section,"inv_name")) or section
                 end
-                if cat == 2 or cat == 3 then
-                    box = grid("box_size") or 1
+                if label == "" then label = section end
+                add("S",section,cat,box,(label:gsub("%c"," ")))
+                local valid = true
+                if exists and ini:line_exist(section,"description") then
+                    local key=ini:r_string(section,"description")
+                    if key and key~="" then
+                        local ok,desc=pcall(game.translate_string,key)
+                        valid = ok and type(desc)=="string"
+                        if ok and type(desc)=="string" and desc~=key and desc~="" then
+                            desc=desc:gsub("%%c%[[^%]]*%]",""):gsub("%c"," "):gsub("\\n"," ")
+                            desc=desc:gsub(" +"," "):gsub("^ ",""):gsub(" $","")
+                            if #desc>480 then desc=desc:sub(1,477).."..." end
+                            if #desc>0 then add("D",section,desc) end
+                        end
+                    end
                 end
-            end
-            if label == "" then label = section end
-            info[section] = {cat=cat,unit=box}
-            add("S",section,cat,box,(label:gsub("%c"," ")))
-            if ini:section_exist(section) then
-                if ini:line_exist(section,"inv_weight") then
+                if exists and ini:line_exist(section,"inv_weight") then
                     local kg = ini:r_float(section,"inv_weight")
                     if kg and kg >= 0 and kg < 100000 then add("M",section,math.floor(kg*1000+.5)) end
                 end
-                local x,y,w,h = grid("inv_grid_x"),grid("inv_grid_y"),grid("inv_grid_width"),grid("inv_grid_height")
-                if x and y and w and h and w > 0 and h > 0 and x+w <= 163 and y+h <= 81 then
-                    add("G",section,x,y,w,h)
+                if exists then
+                    local x,y,w,h = grid("inv_grid_x"),grid("inv_grid_y"),grid("inv_grid_width"),grid("inv_grid_height")
+                    if x and y and w and h and w > 0 and h > 0 and x+w <= 163 and y+h <= 81 then
+                        add("G",section,x,y,w,h)
+                    end
+                end
+                if valid and exists then
+                    local entry = {cat=cat,unit=box}
+                    for i=start+1,#lines do entry[#entry+1]=lines[i] end
+                    current[section] = entry
                 end
             end
         end
@@ -293,23 +326,38 @@ local function snapshot(binder,command)
             end
         end
     end
-    local exclude = {}
-    for slot = 0,actor.slots-1 do
-        local obj = actor:item_in_slot(slot)
-        if obj then exclude[obj:id()] = true end
-    end
-    actor:iterate_inventory(function(_,obj)
-        if exclude[obj:id()] or actor:item_in_belt(obj:id()) or elector:is_quest_item(obj) then return end
-        local cat = elector:is_weapon(obj) and 1 or elector:is_ammo(obj) and 2 or
+    local function category(obj)
+        return elector:is_weapon(obj) and 1 or elector:is_ammo(obj) and 2 or
             elector:is_grenade(obj) and 3 or elector:is_outfit(obj) and 4 or
             elector:is_kit(obj) and 5 or elector:is_medics(obj) and 6 or
             elector:is_artefact(obj) and 7 or elector:is_mpart(obj) and 8 or 9
-        local count, condition = 1, 100
+    end
+    local function condition_of(obj,cat)
+        if cat == 1 or cat == 4 or cat == 5 or cat == 7 or cat == 9 or obj:section() == "detonator" then
+            return math.modf(math.round(obj:condition(),2)*100)
+        end
+        return 100
+    end
+    local exclude = {}
+    for slot = 0,actor.slots-1 do
+        local obj = actor:item_in_slot(slot)
+        if obj and not exclude[obj:id()] then
+            exclude[obj:id()] = true
+            -- A withdrawal can go straight into an empty slot. Record individual
+            -- objects separately; never offer them to the transfer routines.
+            local cat = category(obj)
+            if cat~=2 and cat~=3 and not elector:is_quest_item(obj) then
+                local condition = condition_of(obj,cat)
+                add("E",obj:id(),obj:section(),condition)
+            end
+        end
+    end
+    actor:iterate_inventory(function(_,obj)
+        if exclude[obj:id()] or actor:item_in_belt(obj:id()) or elector:is_quest_item(obj) then return end
+        local cat = category(obj)
+        local count, condition = 1, condition_of(obj,cat)
         if cat == 2 or cat == 3 then
             count = math.max(1,safe_utils.GetAmmoSizeByObj(obj))
-        end
-        if cat == 1 or cat == 4 or cat == 5 or cat == 7 or cat == 9 or obj:section() == "detonator" then
-            condition = math.modf(math.round(obj:condition(),2)*100)
         end
         item(0,obj:section(),cat,condition,count)
         if command then
@@ -324,6 +372,7 @@ local function snapshot(binder,command)
         return ok and result or "error"
     end
     previous=bytes
+    display=current
     bags[0]=binder
     owners=setmetatable(bags,{__mode="v"})
     return bytes
