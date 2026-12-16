@@ -55,6 +55,7 @@ enum Patch : uint32_t {
     RoundedCursor = 8192u,
     Quickload = 16384u,
     PdaArtifacts = 32768u,
+    PdaItems = 65536u,
 };
 
 struct FovOptions {

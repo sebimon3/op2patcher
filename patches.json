@@ -125,6 +125,12 @@
     "type": "pda_artifacts"
   },
   {
+    "id": "pda_items",
+    "name": "PDA Items (experimental)",
+    "description": "Browse the game's item catalog, compare stats and bookmark favorites. Read-only; may contain spoilers. Applies next launch.",
+    "type": "pda_items"
+  },
+  {
     "id": "quickload",
     "name": "Accelerated quickload (experimental)",
     "description": "Speeds up repeated loads on the current level. Applies next launch.",

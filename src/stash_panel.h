@@ -1,5 +1,6 @@
 #pragma once
 #include "stash.h"
+#include "item_browser.h"
 #include "artifact_search.h"
 #include "stash_icons.h"
 #include "notes_book.h"
@@ -12,12 +13,14 @@ class Panel {
 public:
     bool observing = false;
     Icons icons;
-    bool draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Status&, notes::Changes&, bool artifacts=false);
+    bool draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Status&, notes::Changes&, bool artifacts=false, bool items=false);
     void close();
     void cancel_drag() { drag_ = {}; dial_ = {}; reorder_ = 0; }
     void alt(bool down);
     bool wheel(long delta);
 private:
+    browser::Browser browser_;
+    bool items(float w,float h,float s,ImFont* heading,const notes::Status&,notes::Changes&,uint64_t now);
     ArtifactPlan plan_;
     ArtifactSearch search_;
     int quality_ = 1;

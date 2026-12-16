@@ -17,9 +17,10 @@ struct Cursor {
     float x = 0, y = 0;
     bool visible = false;
     static constexpr int count = 7;
-    Tab tabs[count]{}, wiki{}, notes{}, stashes{}, artifacts{};
+    Tab tabs[count]{}, wiki{}, notes{}, stashes{}, artifacts{}, items{};
     int current = -1;
-    bool over_tab() const { return visible && (wiki.contains(x,y) || notes.contains(x,y) || stashes.contains(x,y) || artifacts.contains(x,y)); }
+    bool over_tab() const { return visible && (wiki.contains(x,y) || notes.contains(x,y) || stashes.contains(x,y) || artifacts.contains(x,y) || items.contains(x,y)); }
+    bool over_items() const { return visible && items.contains(x,y); }
     bool over_artifacts() const { return visible && artifacts.contains(x,y); }
     bool over_stashes() const { return visible && stashes.contains(x,y); }
     bool over_notes() const { return visible && notes.contains(x,y); }
@@ -63,15 +64,17 @@ public:
     bool showingNotes = false;
     bool showingStashes = false;
     bool showingArtifacts = false;
-    bool editing() const { return showingNotes || showingStashes || showingArtifacts; }
+    bool showingItems = false;
+    bool editing() const { return showingNotes || showingStashes || showingArtifacts || showingItems; }
     bool pressing = false;
     Cursor cursor{};
     int selection = -1;
-    void open(float w, float h, bool notes = false, bool stashes = false, bool artifacts = false) {
+    void open(float w, float h, bool notes = false, bool stashes = false, bool artifacts = false, bool items = false) {
         layout_ = Layout(w,h);
         showingNotes = notes;
         showingStashes = stashes;
         showingArtifacts = artifacts;
+        showingItems = items;
         active = true;
     }
     void close() {
@@ -80,6 +83,7 @@ public:
         showingNotes = false;
         showingStashes = false;
         showingArtifacts = false;
+        showingItems = false;
         pressing = false;
         selection = -1;
         down_ = false;

@@ -3,6 +3,8 @@
 #include "settings_channel.h"
 #include "stash.h"
 #include "stash_script.h"
+#include "item_browser.h"
+#include "item_catalog.h"
 
 #include <windows.h>
 
@@ -168,6 +170,26 @@ Sample poll(Lua* state, int top, uint64_t now, bool wantBoundary,
     return result;
 }
 
+void catalog_step(Lua* state,int top) {
+    static char key;
+    lua.pushLight(state,&key);
+    lua.rawGet(state,registryIndex);
+    if (lua.type(state,-1)!=functionType) {
+        lua.setTop(state,top);
+        stash::browser::restart();
+        if (lua.loadBuffer(state,items::catalogScript,sizeof(items::catalogScript)-1,"=PDA Items")!=0)
+            return stash::browser::fail();
+        lua.pushLight(state,&key);
+        if (lua.protectedCall(state,1,1,0)!=0 || lua.type(state,-1)!=functionType)
+            return stash::browser::fail();
+    }
+    if (lua.protectedCall(state,0,1,0)!=0 || lua.type(state,-1)!=stringType)
+        return stash::browser::fail();
+    size_t length=0;
+    auto bytes=lua.toString(state,-1,&length);
+    stash::browser::append(bytes,length);
+}
+
 void snapshot_stashes(Lua* state, int top, uint64_t now) {
     lua.pushLight(state,&stashKey);
     lua.rawGet(state,registryIndex);
@@ -207,11 +229,12 @@ void observe(Lua* state, int arguments, int results) {
     } release;
     const auto thread = GetCurrentThreadId();
     const bool wantStashes = stashEnabled && stash::due(now);
-    if (!wantStashes && !enabled.load(std::memory_order_acquire)) return;
+    const bool wantItems=stashEnabled && stash::browser::due();
+    if (!wantItems && !wantStashes && !enabled.load(std::memory_order_acquire)) return;
     const bool wantBoundary = boundaryPolling.load(std::memory_order_acquire);
     const auto interval = wantBoundary ? boundaryInterval : sampleInterval;
     const bool pollDecay = enabled.load(std::memory_order_acquire) && !recent(now, lastPoll, interval - 1);
-    if ((actorThread && thread != actorThread) || (!wantStashes && !pollDecay)) return;
+    if ((actorThread && thread != actorThread) || (!wantItems && !wantStashes && !pollDecay)) return;
     const auto top = lua.getTop(state);
     // The other caller of the stock template passes an integer to
     // on_state_change. Only the local actor binder's script may publish.
@@ -223,6 +246,11 @@ void observe(Lua* state, int arguments, int results) {
     if (!actorScript) return;
     actorThread = thread;
     if (pollDecay) lastPoll = now;
+    if (wantItems) {
+        try { catalog_step(state,top); }
+        catch (...) { stash::browser::fail(); }
+        lua.setTop(state,top);
+    }
     if (wantStashes) {
         try { snapshot_stashes(state,top,now); }
         catch (...) { stash::publish(nullptr,0,now); }

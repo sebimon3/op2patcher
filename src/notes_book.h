@@ -10,6 +10,8 @@ struct StashNames {
     std::map<std::string,std::string> labels;
     std::map<std::string,int> order, tags, targets;
     std::set<std::string> excludedArtifacts;
+    std::set<std::string> favoriteItems;
+    bool skipItemWarning = false;
     std::string encode() const;
     bool load(const std::string& bytes);
 };

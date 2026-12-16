@@ -29,10 +29,10 @@ public:
     notes::Panel notebook;
     stash::Panel stashes;
     bool draw_notes(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
-                    const wiki::Cursor& cursor, const Status& status, Requests& requests, bool showStashes = false, bool artifacts = false);
+                    const wiki::Cursor& cursor, const Status& status, Requests& requests, bool showStashes = false, bool artifacts = false, bool items = false);
     void notes_key(unsigned scan, bool down, HKL layout, uint64_t now);
     void notes_layout();
-    void notes_mouse(float x, float y, unsigned offset, LONG data, bool artifacts);
+    void notes_mouse(float x, float y, unsigned offset, LONG data, bool forwardRight);
     void cancel_editor_mouse();
     bool draw(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
               const Status& status, Requests& requests, const artifactdecay::Sample& decay = {});

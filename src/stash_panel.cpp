@@ -20,6 +20,11 @@ void text(ImU32 color, const std::string& str) {
     ImGui::TextUnformatted(str.c_str());
     ImGui::PopStyleColor();
 }
+void textWrapped(ImU32 color, const std::string& str) {
+    ImGui::PushStyleColor(ImGuiCol_Text,color);
+    ImGui::TextWrapped("%s",str.c_str());
+    ImGui::PopStyleColor();
+}
 void title(ImFont* font, float s, const std::string& str) {
     ImGui::PushFont(font,std::round(s*1.25f));
     text(amber,str);
@@ -55,6 +60,7 @@ void cell(ImVec2 pos, float l, float r, ImU32 col, const std::string& label, boo
 } // namespace
 
 void Panel::close() {
+    browser_.close();
     search_.cancel();
     showItem_=false;
     plan_ = {};
@@ -545,7 +551,7 @@ void Panel::inventory(bool stored, float s, ImFont* heading) {
                 else text(muted,"No description available.");
                 if (item.grams>=0) {
                     char weight[64];
-                    std::snprintf(weight,sizeof weight,"%.3f kg per %s",item.grams*.001,item.unit>1 ? "full box" : "item");
+                    std::snprintf(weight,sizeof weight,"%.2f kg per %s",item.grams*.001,item.unit>1 ? "full box" : "item");
                     text(green,weight);
                 }
                 text(muted,g.section);
@@ -1668,9 +1674,815 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
     }
 }
 
-bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Status& status, notes::Changes& changes, bool showArtifacts) {
-    if (observing) request(now,showArtifacts);
-    auto next = read(now);
+static std::string quantity(double value) {
+    char buf[64];
+    std::snprintf(buf,sizeof(buf),"%.2f",value);
+    std::string result(buf);
+    while (result.back()=='0') result.pop_back();
+    if (result.back()=='.') result.pop_back();
+    return result;
+}
+
+static void recipeChart(browser::Browser& b,const browser::Catalog& data,const browser::Chain& chain,
+                        const Icons& icons,float s) {
+    auto& view=b.chart;
+    const auto& cards=chain.cards;
+    constexpr float width=16, pitch=19, header=2.65f, row=1.65f;
+    // Longest distance from the goal puts every shared producer strictly
+    // to the left of its consumers. Preserve traversal order within a layer.
+    std::map<int,std::vector<int>> columns;
+    std::map<int,ImVec2> pos;
+    float height=0;
+    for (auto node:chain.nodes) {
+        auto it=cards.find(node.index);
+        if (it!=cards.end() && pos.emplace(node.index,ImVec2{}).second)
+            columns[it->second.depth].push_back(node.index);
+    }
+    if (columns.empty()) return;
+    const int last=columns.rbegin()->first;
+    for (auto& [depth,ids]:columns) {
+        float y=0;
+        for (int id:ids) {
+            pos[id]={(last-depth)*pitch,y};
+            y+=header+row*cards.at(id).inputs.size()+1;
+        }
+        height=std::max(height,y-1);
+        for (int id:ids) pos[id].y-=(y-1)*.5f;
+    }
+    const auto start=ImGui::GetCursorScreenPos();
+    const auto size=ImGui::GetContentRegionAvail();
+    if (size.x<1 || size.y<1) return;
+    const float span=last*pitch+width;
+    const float fit=std::min({1.f,size.x/((span+1)*s),size.y/((height+4)*s)});
+    if (view.zoom<=0) {
+        // Fit compact chains, but start wide graphs at their result rather
+        // than shrinking all the labels to overview size.
+        view.zoom=view.zoom<0?fit:std::max(fit,.75f);
+        view.x=std::min(0.f,(size.x/(view.zoom*s)-span-1)*.5f);
+        view.y=0;
+    }
+    ImGui::InvisibleButton("chart",size);
+    const bool over=ImGui::IsItemHovered();
+    const auto& io=ImGui::GetIO();
+    const ImVec2 center{start.x+size.x*.5f,start.y+size.y*.5f};
+    if (over && io.MouseWheel) {
+        const float old=view.zoom;
+        view.zoom=std::clamp(old*std::pow(1.2f,io.MouseWheel),std::min(fit,.4f),2.f);
+        view.x+=(io.MousePos.x-center.x)*(1/view.zoom-1/old)/s;
+        view.y+=(io.MousePos.y-center.y)*(1/view.zoom-1/old)/s;
+    }
+    const float u=s*view.zoom;
+    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0)) {
+        view.x+=io.MouseDelta.x/u;
+        view.y+=io.MouseDelta.y/u;
+    }
+    view.x=std::clamp(view.x,-span*.5f,span*.5f);
+    view.y=std::clamp(view.y,-height*.5f,height*.5f);
+    auto screen=[&](float x,float y) {
+        return ImVec2{center.x+(x-span*.5f+view.x)*u,center.y+(y+view.y)*u};
+    };
+    auto* d=ImGui::GetWindowDrawList();
+    d->PushClipRect(start,{start.x+size.x,start.y+size.y},true);
+    d->AddRectFilled(start,{start.x+size.x,start.y+size.y},rail);
+    int trace=view.trace;
+    view.trace=-1;
+    if (ImGui::IsMouseClicked(0)) view.pressed=-1;
+    bool routeHover=false;
+    for (auto [id,p]:pos) {
+        const auto& card=cards.at(id);
+        const auto a=screen(p.x,p.y);
+        const float x=(io.MousePos.x-a.x)/u,y=(io.MousePos.y-a.y)/u;
+        if (!over || x<0 || x>=width || y<0 || y>=header+row*card.inputs.size()) continue;
+        const auto& r=data.rows[id];
+        const int ingredient=y<header?-1:int((y-header)/row);
+        trace=ingredient<0?id:card.inputs.at(std::min(ingredient,int(card.inputs.size())-1));
+        routeHover=ingredient<0 && r.recipes.size()>1 && x>=width-3;
+        if (routeHover && ImGui::IsMouseClicked(0)) view.pressed=id;
+        if (routeHover && view.pressed==id && ImGui::IsMouseReleased(0) && io.MouseDragMaxDistanceSqr[0]<16) {
+            b.routes[id]=(card.route+1)%int(r.recipes.size());
+            b.folded.clear();
+            view.pressed=-1;
+        } else if (!routeHover && ImGui::IsMouseDoubleClicked(0)) {
+            view.x=span*.5f-p.x-width*.5f;
+            view.y=-p.y-(header+row*card.inputs.size())*.5f;
+        }
+        if (!ImGui::IsMouseDown(0)) {
+            ImGui::BeginTooltip();
+            text(amber,data.rows[trace].item.name);
+            if (auto it=cards.find(trace);it!=cards.end()) {
+                const auto& c=it->second;
+                text(ink,data.rows[trace].recipes[c.route].info);
+                text(green,"Needed: "+quantity(c.demand)+"   /   Attempts: "+quantity(c.attempts));
+                if (routeHover) text(muted,"Click to switch this recipe everywhere.");
+            } else text(green,"Base ingredient   /   Needed: "+quantity(chain.materials.at(trace)));
+            ImGui::EndTooltip();
+        }
+        break;
+    }
+    // Highlight the selected item's inputs and every recipe using it.
+    std::set<int> lit;
+    if (trace>=0) {
+        lit.insert(trace);
+        for (const auto& [id,c]:cards) {
+            if (id==trace) lit.insert(c.inputs.begin(),c.inputs.end());
+            if (std::find(c.inputs.begin(),c.inputs.end(),trace)!=c.inputs.end()) lit.insert(id);
+        }
+    }
+    // Long links run outside the card stack; draw traced links last.
+    for (int pass=0;pass<2;++pass) for (auto [id,p]:pos) {
+        const auto& inputs=cards.at(id).inputs;
+        for (int i=0;i<int(inputs.size());++i) {
+            const int src=inputs[i];
+            const bool hot=src==trace || id==trace;
+            if (hot!=bool(pass) || !pos.count(src)) continue;
+            auto q=pos.at(src);
+            const float x=q.x+width,y=q.y+header*.5f,to=p.y+header+(i+.5f)*row;
+            const auto color=hot?amber:trace>=0?rule:IM_COL32(178,157,101,255);
+            const float lane=.48f+.46f*(i%5);
+            const auto end=screen(p.x,to);
+            if (p.x-q.x>pitch+.1f) {
+                const float bus=(y+to<0?-1:1)*(height*.5f+.45f+.21f*(src%6));
+                ImVec2 path[]={screen(x,y),screen(x+lane,y),screen(x+lane,bus),
+                               screen(p.x-lane,bus),screen(p.x-lane,to),end};
+                d->AddPolyline(path,6,color,hot?2.f:1.f,ImDrawFlags_None);
+            } else {
+                ImVec2 path[]={screen(x,y),screen(p.x-lane,y),screen(p.x-lane,to),end};
+                d->AddPolyline(path,4,color,hot?2.f:1.f,ImDrawFlags_None);
+            }
+            d->AddTriangleFilled(end,screen(p.x-.4f,to-.23f),screen(p.x-.4f,to+.23f),color);
+        }
+    }
+    const float font=std::max(5.f,std::round(u));
+    for (auto [id,p]:pos) {
+        const auto& card=cards.at(id);
+        const auto& rec=data.rows[id];
+        const auto a=screen(p.x,p.y),z=screen(p.x+width,p.y+header+row*card.inputs.size());
+        if (!ImGui::IsRectVisible(a,z)) continue;
+        auto label=[&](float x,float y,float end,ImU32 color,const std::string& str) {
+            auto at=screen(p.x+x,p.y+y);
+            ImVec4 clip{at.x,at.y-u,a.x+end*u,at.y+u};
+            d->AddText(ImGui::GetFont(),font,{at.x,at.y-font*.5f},color,str.c_str(),nullptr,0,&clip);
+        };
+        d->AddRectFilled(a,z,paper);
+        d->AddRectFilled(a,screen(p.x+width,p.y+header),selected);
+        thumbnail(icons,rec.item,a,.1f*u,u,header*u);
+        const bool alt=rec.recipes.size()>1;
+        const float right=width-(alt?3.f:0.f);
+        const auto count="x"+quantity(card.demand);
+        const float left=right-ImGui::CalcTextSize(count.c_str()).x/ImGui::GetFontSize()-.45f;
+        label(2,.76f,left-.1f,amber,rec.item.name);
+        label(left,.76f,right,green,count);
+        const auto& anomaly=rec.recipes[card.route].anomaly;
+        std::string zone=anomaly.empty()?"Anomaly unknown":"Anomaly: "+anomaly;
+        if (!anomaly.empty() && ImGui::GetFont()->CalcTextSizeA(font,FLT_MAX,0,zone.c_str()).x>(right-2.1f)*u)
+            zone="In: "+anomaly;
+        label(2,1.93f,right-.1f,IM_COL32(143,211,217,255),zone);
+        if (alt) {
+            d->AddRectFilled(screen(p.x+right,p.y+.18f),screen(p.x+width-.18f,p.y+header-.18f),
+                routeHover && trace==id?hover:rail);
+            label(right+.3f,header*.5f,width,ink,number(card.route+1)+"/"+number(int(rec.recipes.size())));
+        }
+        for (int i=0;i<int(card.inputs.size());++i) {
+            const int input=card.inputs[i];
+            const float y=header+row*i;
+            auto at=screen(p.x,p.y+y);
+            if (input==trace || !(i%2))
+                d->AddRectFilled(at,screen(p.x+width,p.y+y+row),input==trace?selected:IM_COL32(42,44,41,255));
+            thumbnail(icons,data.rows[input].item,at,.1f*u,u,row*u);
+            label(2,y+row*.5f,width-.15f,cards.count(input)?ink:muted,data.rows[input].item.name);
+        }
+        d->AddRect(a,z,id==trace || id==b.chainRoot?amber:rule);
+        if (trace>=0 && !lit.count(id)) d->AddRectFilled(a,z,IM_COL32(15,15,16,145));
+    }
+    d->PopClipRect();
+}
+
+static void recipeTree(browser::Browser&,const browser::Catalog&,const browser::Chain&,
+                       const Icons&,float,float,bool);
+static void recipeTotals(browser::ChartView&,const browser::Catalog&,const browser::Chain&,
+                         const Icons&,float,bool);
+
+static void recipeWindow(browser::Browser& b,const browser::Catalog& data,const Icons& icons,
+                         float s,ImFont* heading,bool open,int radius,uint64_t now) {
+    constexpr auto popup="Full recipe chain###recipeChain";
+    if (open) ImGui::OpenPopup(popup);
+    if (!ImGui::IsPopupOpen(popup)) { b.chainRoot=-1; return; }
+    const auto display=ImGui::GetIO().DisplaySize;
+    auto& view=b.chart;
+    if (open) view={};
+    ImGui::SetNextWindowSize({display.x*.91f,display.y*.83f});
+    ImGui::SetNextWindowPos({display.x*.5f,display.y*.5f},ImGuiCond_Always,{.5f,.5f});
+    if (!ImGui::BeginPopupModal(popup,nullptr,plain)) return;
+    title(heading,s,"TRANSMUTATION");
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button,view.tree?hover:selected);
+    if (ImGui::Button("Flowchart",{8*s,0})) view.tree=false;
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button,view.tree?selected:hover);
+    if (ImGui::Button("Tree",{5*s,0})) view.tree=true;
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    ImGui::Checkbox("Account for failed attempts",&view.expected);
+    ImGui::SameLine(ImGui::GetWindowWidth()-7*s);
+    if (ImGui::Button("Close",{6*s,0}) || ImGui::IsKeyPressed(ImGuiKey_F24,false) ||
+        b.chainRoot<0 || b.chainRoot>=int(data.rows.size())) {
+        b.chainRoot=-1;
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    ImGui::Separator();
+    browser::Chain chain;
+    if (!chain.resolve(data,b.chainRoot,b.routes,view.expected) || (view.expected && !chain.known)) {
+        textWrapped(amber,"Incomplete chain or unknown outcome. Totals unavailable.");
+        ImGui::EndPopup();
+        return;
+    }
+    auto& stock=view.supplies;
+    stock.update(now?read(now):nullptr,radius,data,chain);
+    const auto& rows=data.rows;
+    double total=0;
+    for (auto [id,n]:chain.materials) total+=n;
+    textWrapped(green,rows[b.chainRoot].item.name+"   /   "+quantity(chain.attempts)+
+        (chain.attempts==1?" attempt":" attempts")+"   /   "+quantity(total)+(total==1?" base item":" base items")+
+        (view.expected?"   /   "+quantity(chain.failures)+" Cobblestone produced":""));
+    textWrapped(muted,view.expected?"Averages. Failure drops are not deducted from ingredients.":"Assumes every attempt succeeds.");
+    ImGui::SameLine();
+    if (ImGui::Button("Reset routes")) { b.routes=data.defaults; b.folded.clear(); view.zoom=0; }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",data.defaults.empty()?"Restore catalog order.":
+        "Fewest base ingredients from scratch, assuming success.");
+    if (!view.tree) {
+        ImGui::SameLine();
+        if (ImGui::Button("Fit all")) view.zoom=-1;
+        ImGui::SameLine();
+        if (ImGui::Button("Reset zoom")) { view.zoom=1; view.x=view.y=0; }
+        ImGui::SameLine();
+        if (ImGui::Button(view.list?"Hide ingredients":"Show ingredients")) {
+            view.list=!view.list; view.zoom=0;
+            if (!view.list) view.shortages=false;
+        }
+        textWrapped(muted,"Drag to pan  /  Wheel to zoom  /  Double-click to center  /  Hover to trace  /  Click 1/2 to switch route");
+    } else {
+        if (ImGui::Button("Expand all")) b.folded.clear();
+        ImGui::SameLine();
+        if (ImGui::Button("Collapse branches"))
+            for (int i=1;i<int(chain.nodes.size());++i) b.folded.insert(i);
+        ImGui::SameLine();
+        text(muted,"Click a branch to fold it. Route choices apply to all copies.");
+    }
+    ImGui::Separator();
+    if (stock.snapshot) {
+        text(stock.capacity?green:amber,"Stash: "+number(stock.capacity)+" craftable");
+        ImGui::SameLine();
+        text(muted,"  /  "+number(stock.bags)+(stock.bags==1?" bag":" bags")+" within "+number(radius)+
+            " m   |   Selected routes, 100% success, supplies only");
+        ImGui::SameLine();
+        if (ImGui::Button(view.shortages?"Base totals":"Show missing")) {
+            view.shortages=!view.shortages;
+            if (!view.list) { view.list=true; view.zoom=0; }
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(
+            "Uses stored intermediates first. Excludes pack, belt and existing results.\n"
+            "Does not check unlocks or anomaly access. No items are moved.");
+    } else {
+        text(muted,"Stash: no current inventory available");
+    }
+    const bool list=view.tree || view.list;
+    const float left=list?std::floor(ImGui::GetContentRegionAvail().x*(view.tree?.68f:.78f)):0;
+    text(amber,view.tree?"Recipe steps":"Ingredients  >  Transmutations  >  Result");
+    if (!view.tree && view.zoom>0) {
+        ImGui::SameLine();
+        text(muted,"  /  Zoom "+number(int(std::round(view.zoom*100)))+"%");
+    }
+    if (list) {
+        ImGui::SameLine(left+s);
+        text(amber,view.shortages && stock.snapshot?
+            "Missing for "+number(stock.capacity+1):"Base ingredients");
+    }
+    if (!view.tree) {
+        ImGui::BeginChild("chainChart",{left,0},ImGuiChildFlags_Borders,plain);
+        recipeChart(b,data,chain,icons,s);
+        ImGui::EndChild();
+    } else recipeTree(b,data,chain,icons,s,left,open);
+    if (list) recipeTotals(view,data,chain,icons,s,open);
+    ImGui::EndPopup();
+}
+
+static void recipeTree(browser::Browser& b,const browser::Catalog& data,const browser::Chain& chain,
+                       const Icons& icons,float s,float left,bool open) {
+    const auto& rows=data.rows;
+    ImGui::BeginChild("chainTree",{left,0},ImGuiChildFlags_Borders);
+    if (open) ImGui::SetScrollY(0);
+    const float width=ImGui::GetContentRegionAvail().x;
+    int hiddenBelow=99;
+    for (int i=0;i<int(chain.nodes.size());++i) {
+        const auto node=chain.nodes[i];
+        if (node.depth>hiddenBelow) continue;
+        const auto& item=rows[node.index];
+        const bool branch=!item.recipes.empty(), folded=branch && b.folded.count(i);
+        hiddenBelow=folded?node.depth:99;
+        const float indent=std::min(width*.35f,node.depth*1.12f*s);
+        const float height=branch?2.8f*s:1.55f*s;
+        const auto p=ImGui::GetCursorScreenPos();
+        if (!ImGui::IsRectVisible({width,height})) { ImGui::Dummy({width,height}); continue; }
+        ImGui::PushID(i);
+        const bool alternate=item.recipes.size()>1;
+        const float end=width-(alternate?8*s:0);
+        if (branch) {
+            if (ImGui::InvisibleButton("fold",{end,height})) {
+                if (folded) b.folded.erase(i); else b.folded.insert(i);
+            }
+        } else ImGui::Dummy({end,height});
+        auto* d=ImGui::GetWindowDrawList();
+        if (branch || i%2==0) d->AddRectFilled(p,{p.x+end,p.y+height},
+            branch?(ImGui::IsItemHovered()?hover:selected):IM_COL32(70,80,74,45));
+        for (float x=.5f*s;x<indent;x+=1.12f*s)
+            d->AddLine({p.x+x,p.y},{p.x+x,p.y+height},rule);
+        const ImVec2 label{p.x,p.y+.2f*s};
+        if (branch) cell(label,indent,indent+s,amber,folded?"+":"-");
+        const float x=thumbnail(icons,item.item,p,indent+1.1f*s,s,height);
+        cell(label,x,end,branch?amber:ink,item.item.name);
+        if (branch) cell({p.x,p.y+1.48f*s},x,end,ink,item.recipes[node.route].info);
+        if (alternate) {
+            ImGui::SameLine(0,0);
+            const auto caption="Route "+number(node.route+1)+"/"+number(int(item.recipes.size()));
+            if (ImGui::Button(caption.c_str(),{8*s,height})) {
+                b.routes[node.index]=(node.route+1)%int(item.recipes.size());
+                b.chart.zoom=0;
+                b.folded.clear();
+            }
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+}
+
+static void recipeTotals(browser::ChartView& view,const browser::Catalog& data,const browser::Chain& chain,
+                         const Icons& icons,float s,bool open) {
+    const auto& rows=data.rows;
+    ImGui::SameLine();
+    const bool missing=view.shortages && view.supplies.snapshot;
+    ImGui::BeginChild(missing?"chainMissing":"chainTotals",{0,0},ImGuiChildFlags_Borders);
+    if (open) ImGui::SetScrollY(0);
+    auto line=[&](int id,double count) {
+        const auto p=ImGui::GetCursorScreenPos();
+        const auto& item=rows[id].item;
+        const float x=thumbnail(icons,item,p,0,s,1.7f*s);
+        const auto label=quantity(count)+"x";
+        const float space=std::max((view.expected?5.f:3.2f)*s,ImGui::CalcTextSize(label.c_str()).x+.25f*s);
+        cell({p.x,p.y+.22f*s},x,x+space,missing?amber:green,label);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX()+x+space);
+        textWrapped(ink,item.name);
+        if (ImGui::IsMouseHoveringRect(p,{p.x+ImGui::GetWindowWidth(),ImGui::GetCursorScreenPos().y}) &&
+            ImGui::IsWindowHovered()) view.trace=id;
+        if (ImGui::GetCursorScreenPos().y<p.y+1.7f*s) ImGui::Dummy({0,.35f*s});
+    };
+    if (missing) {
+        for (auto [id,count]:view.supplies.missing) line(id,double(count));
+    } else for (auto [id,count]:chain.materials) line(id,count);
+    ImGui::EndChild();
+}
+
+bool Panel::items(float w,float h,float s,ImFont* heading,const notes::Status& status,notes::Changes& changes,uint64_t now) {
+    auto& b=browser_;
+    auto& v=b.view;
+    const bool ready=loaded_ && status.result.load()==notes::Result::Ready;
+    if (b.chainRoot<0 && ImGui::IsKeyPressed(ImGuiKey_F24,false)) {
+        if (ImGui::IsAnyItemActive()) ImGui::ClearActiveID();
+        else return false;
+    }
+    if (!b.accepted && !names_.skipItemWarning) {
+        const float width=std::min(w*.83f,36*s);
+        ImGui::SetCursorPos({(w-width)/2,(h-11*s)/2});
+        ImGui::PushStyleColor(ImGuiCol_ChildBg,paper);
+        ImGui::BeginChild("spoilers",{width,11*s},ImGuiChildFlags_Borders,plain);
+        title(heading,s,"Spoiler warning");
+        ImGui::Separator();
+        ImGui::TextWrapped("Depending on what you look at, this catalog may reveal quest details, secret items and late-game discoveries.");
+        ImGui::Spacing();
+        ImGui::BeginDisabled(!ready);
+        ImGui::Checkbox("Do not show again",&b.remember);
+        ImGui::EndDisabled();
+        if (ImGui::Button("Continue",{8*s,1.65f*s})) {
+            b.accepted=true;
+            if (ready && b.remember) {
+                auto next=names_;
+                next.skipItemWarning=true;
+                save_settings(std::move(next),changes);
+            }
+        }
+        ImGui::SameLine();
+        const bool cancel=ImGui::Button("Cancel",{7*s,1.65f*s});
+        if (!ready) text(muted,"Preferences unavailable this session.");
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        return !cancel;
+    }
+    browser::request(observing);
+    auto data=browser::catalog();
+    if (!data) {
+        ImGui::SetCursorPos({2*s,2*s});
+        const int n=browser::progress();
+        text(amber,!observing || n<0 ? "Item catalog unavailable. The game data could not be read." :
+            "Indexing game items...  "+number(n));
+        return true;
+    }
+    const auto& rows=data->rows;
+    const auto& favorites=names_.favoriteItems;
+    const float left=std::max(14*s,std::floor(w*.18f)),right=std::floor(w*.335f);
+    const float middle=w-left-right;
+    auto pane=[&](const char* name,float x,float width) {
+        icons.pane(x,width,h,s);
+        ImGui::SetCursorPos({x,0});
+        ImGui::BeginChild(name,{width,h},ImGuiChildFlags_AlwaysUseWindowPadding,ImGuiWindowFlags_NoSavedSettings);
+    };
+    auto reset=[&] {
+        b.dirty=b.restore=true;
+        b.hovered=v.locked=-1;
+        v.scroll=0;
+        b.forward.clear();
+    };
+    pane("categories",0,left);
+    title(heading,s,"Items");
+    ImGui::Separator();
+    auto category=[&](const std::string& name) {
+        if (ImGui::Selectable(name.empty()?"All items":name.c_str(),v.category==name) && v.category!=name) {
+            auto next=v;
+            next.category=name;
+            next.locked=-1;
+            next.scroll=0;
+            b.visit(next);
+        }
+    };
+    category("");
+    for (const auto& name:data->categories) category(name);
+    ImGui::Separator();
+    if (ImGui::Checkbox("Favorites only",&v.favorites)) reset();
+    if (ImGui::Checkbox("Search descriptions",&v.descriptions)) reset();
+    ImGui::Spacing();
+    text(muted,"Entries");
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::Combo("##technical",&v.technical,"All entries\0Standard only\0Technical only\0")) reset();
+    text(muted,"Stat or effect");
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##effect",v.field.empty()?"Any stat":v.field.c_str())) {
+        if (ImGui::Selectable("Any stat",v.field.empty())) { v.field.clear(); reset(); }
+        for (const auto& field:data->fields)
+            if (ImGui::Selectable(field.c_str(),field==v.field)) { v.field=field; reset(); }
+        ImGui::EndCombo();
+    }
+    ImGui::BeginDisabled(v.field.empty());
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::Combo("##sign",&v.sign,"Any value\0Positive\0Negative\0")) reset();
+    ImGui::EndDisabled();
+    if (ImGui::Button("Clear filters",{-1,0})) {
+        browser::Location next;
+        next.mode=v.mode;
+        b.visit(next);
+    }
+    ImGui::Spacing();
+    ImGui::TextWrapped("Search by name or ID. Use & for both terms and | for either.");
+    if (!ready || full_) text(amber,"Settings not saved");
+    else if (ticket_ && status.saved.load()!=ticket_) text(muted,"Saving...");
+    ImGui::EndChild();
+
+    pane("catalog",left,middle);
+    auto history=[&](bool previous) {
+        ImGui::BeginDisabled((previous?b.back:b.forward).empty());
+        if (ImGui::Button(previous?"< Back":"Forward >")) b.navigate(previous);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+    };
+    history(true);
+    history(false);
+    text(amber,v.category.empty()?"All items":"All items / "+v.category);
+    if (v.query[0] && b.chainRoot<0 && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        if (ImGui::GetActiveID()==ImGui::GetID("##findItem")) ImGui::ClearActiveID();
+        v.query[0]='\0';
+        reset();
+    }
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputTextWithHint("##findItem","Find item (right-click to clear)",v.query,sizeof v.query)) reset();
+    const float full=ImGui::GetContentRegionAvail().x;
+    ImGui::SetNextItemWidth(full*.30f);
+    if (ImGui::Combo("##layout",&v.mode,"Compact\0Grid\0Details\0")) { v.scroll=0; b.restore=true; }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(full*.42f);
+    static constexpr const char* orders[]={"Name","Category","Weight","Base value","Internal ID","Selected Stat or Effect"};
+    if (v.field.empty() && v.sort==browser::Location::selectedStat) v.sort=0;
+    if (ImGui::Combo("##order",&v.sort,orders,IM_ARRAYSIZE(orders)-(v.field.empty()?1:0))) reset();
+    ImGui::SameLine();
+    if (ImGui::Button(v.reverse?"Descending":"Ascending",{-1,0})) { v.reverse=!v.reverse; reset(); }
+    if (b.dirty) b.filter(*data,favorites);
+    ImGui::Separator();
+    const int count=int(b.matches.size());
+    text(muted,number(count)+" / "+number(int(rows.size()))+" entries    |    Click to lock or unlock");
+    if (v.mode==2) {
+        auto p=ImGui::GetCursorScreenPos();
+        cell(p,0,.4f*full,amber,"Name");
+        cell(p,.40f*full,.65f*full-.5f*s,amber,v.sort==browser::Location::selectedStat?v.field:"Category");
+        cell(p,.65f*full,.83f*full,amber,"Weight");
+        cell(p,.83f*full,full,amber,"Value");
+        ImGui::Dummy({1,s});
+    }
+    ImGui::BeginChild("results",{0,0},0,ImGuiWindowFlags_AlwaysVerticalScrollbar);
+    if (b.restore) { ImGui::SetScrollY(v.scroll); b.restore=false; }
+    else v.scroll=ImGui::GetScrollY();
+    if (!count) text(muted,"No matches. Try clearing filters.");
+    const float available=ImGui::GetContentRegionAvail().x;
+    const int columns=v.mode==2 ? 1 : std::max(1,int(available/((v.mode==1?8.f:15.f)*s)));
+    const float width=std::floor(available/columns),height=(v.mode==1?5.4f:1.75f)*s;
+    auto image=[&](const Item& item,ImVec2 p,float dx,float dy) {
+        if (!item.width || !icons.texture()) return;
+        const auto scale=std::min(dx/item.width,dy/item.height);
+        const auto a=.5f*scale*item.width,c=.5f*scale*item.height;
+        ImGui::GetWindowDrawList()->AddImage(reinterpret_cast<ImTextureID>(icons.texture()),
+            {p.x-a,p.y-c},{p.x+a,p.y+c},{(item.x*50+2)/8192.f,(item.y*50+2)/4096.f},
+            {((item.x+item.width)*50-2)/8192.f,((item.y+item.height)*50-2)/4096.f});
+    };
+    ImGuiListClipper clip;
+    clip.Begin((count+columns-1)/columns,height+ImGui::GetStyle().ItemSpacing.y);
+    while (clip.Step()) for (int line=clip.DisplayStart;line<clip.DisplayEnd;++line) {
+        for (int col=0;col<columns && line*columns+col<count;++col) {
+            if (col) ImGui::SameLine(0,0);
+            const auto idx=b.matches[line*columns+col];
+            const auto& r=rows[idx];
+            const auto p=ImGui::GetCursorScreenPos();
+            ImGui::PushID(idx);
+            if (ImGui::InvisibleButton("entry",{width,height})) {
+                auto next=v;
+                next.locked=v.locked==idx ? -1 : idx;
+                b.visit(next);
+            }
+            const bool over=ImGui::IsItemHovered();
+            if (over && v.locked<0) b.hovered=idx;
+            if (over || v.locked==idx || line%2)
+                ImGui::GetWindowDrawList()->AddRectFilled(p,{p.x+width-1,p.y+height},
+                    v.locked==idx?selected:over?hover:IM_COL32(70,80,74,45));
+            const auto color=favorites.count(r.id)?amber:r.technical?muted:ink;
+            if (v.mode==1) {
+                image(r.item,{p.x+width*.5f,p.y+2*s},width-s,3.7f*s);
+                cell({p.x,p.y+4*s},.2f*s,width-.2f*s,color,r.item.name);
+            } else {
+                auto label=ImVec2(p.x,p.y+.32f*s);
+                thumbnail(icons,r.item,p,0,s,height);
+                cell(label,2*s,v.mode==2?.4f*full-.5f*s:width-.2f*s,color,r.item.name);
+                if (v.mode==2) {
+                    const auto* stat=v.sort==browser::Location::selectedStat?v.matchingStat(r):nullptr;
+                    cell(label,.40f*full,.65f*full-.5f*s,stat?ink:muted,stat?stat->display:r.category);
+                    cell(label,.65f*full,.83f*full,ink,r.weight);
+                    cell(label,.83f*full,width,ink,r.cost);
+                }
+            }
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::EndChild();
+    pane("inspection",left+middle,right);
+    bool openChain=false;
+    const int index=v.locked>=0?v.locked:b.hovered;
+    if (index!=b.lastDetail) { ImGui::SetScrollY(0); b.lastDetail=index; }
+    if (index<0) {
+        title(heading,s,"Item details");
+        ImGui::TextWrapped("Hover over an item to inspect it. Click to lock its details, then pin it to compare with other items in the same category.");
+        if (b.pinned>=0) ImGui::TextWrapped("Pinned: %s",rows[b.pinned].item.name.c_str());
+    } else {
+        const auto& r=rows[index];
+        ImGui::PushFont(heading,std::round(s*1.25f));
+        ImGui::PushStyleColor(ImGuiCol_Text,amber);
+        ImGui::TextWrapped("%s",r.item.name.c_str());
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+        textWrapped(muted,r.id);
+        ImGui::Separator();
+        auto p=ImGui::GetCursorScreenPos();
+        auto* draw=ImGui::GetWindowDrawList();
+        const ImVec2 corner{p.x+6.2f*s,p.y+4.5f*s};
+        draw->AddRectFilled(p,corner,IM_COL32(12,15,14,100));
+        draw->AddRect(p,corner,rule);
+        image(r.item,{p.x+3.1f*s,p.y+2.25f*s},5.8f*s,4.1f*s);
+        ImGui::Dummy({6.4f*s,4.6f*s});
+        ImGui::SameLine();
+        ImGui::BeginGroup();
+        text(green,r.category+(r.technical?" / Technical":""));
+        text(ink,"Weight: "+(r.weight.empty()?"-":r.weight));
+        text(ink,"Base value: "+(r.cost.empty()?"-":r.cost));
+        if (r.item.width) text(muted,"Size: "+number(r.item.width)+" x "+number(r.item.height));
+        ImGui::EndGroup();
+        ImGui::BeginDisabled(!ready);
+        const bool fav=favorites.count(r.id)!=0;
+        if (ImGui::Button(fav?"Unfavorite":"Favorite")) {
+            auto next=names_;
+            if (fav) next.favoriteItems.erase(r.id); else next.favoriteItems.insert(r.id);
+            if (save_settings(std::move(next),changes) && v.favorites) reset();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button(b.pinned==index?"Unpin":"Pin to compare")) {
+            b.pinned=b.pinned==index?-1:index;
+            v.locked=-1;
+            b.hovered=index;
+        }
+        if (v.locked>=0) {
+            ImGui::SameLine();
+            if (ImGui::Button("Unlock")) { v.locked=-1; b.hovered=index; }
+        }
+        const auto* base=b.pinned>=0 && b.pinned!=index ? &rows[b.pinned] : nullptr;
+        if (base) {
+            textWrapped(ink,"Pinned: "+base->item.name);
+            if (base->category!=r.category) { text(muted,"Choose the same category to compare."); base=nullptr; }
+        }
+        ImGui::Separator();
+        auto section=[&](const std::string& name) {
+            const auto pos=ImGui::GetCursorScreenPos();
+            const float width=ImGui::GetContentRegionAvail().x, height=std::round(1.38f*s);
+            draw->AddRectFilled(pos,{pos.x+width,pos.y+height},IM_COL32(91,86,59,80));
+            draw->AddRectFilled(pos,{pos.x+std::ceil(.12f*s),pos.y+height},amber);
+            cell({pos.x,pos.y+std::floor((height-ImGui::GetFontSize())*.5f)},.48f*s,width,amber,name);
+            ImGui::Dummy({width,height});
+        };
+        int stripe=0;
+        auto stat=[&](const std::string& label,const std::string& value,double delta,const std::string& unit,bool lower) {
+            std::string change;
+            if (base && std::abs(delta)>.00001) {
+                char buffer[64];
+                std::snprintf(buffer,sizeof buffer,"%+.10g",delta);
+                change=unit==" kg" ? browser::weightText(delta,true) : buffer+unit;
+            }
+            const auto tint=(delta<0)==lower?green:IM_COL32(223,135,112,255);
+            const float width=ImGui::GetContentRegionAvail().x;
+            const float split=width*.48f, end=base?width*.76f:width;
+            if (ImGui::CalcTextSize(label.c_str()).x>split-.7f*s ||
+                ImGui::CalcTextSize(value.c_str()).x>end-split-.6f*s ||
+                (!change.empty() && ImGui::CalcTextSize(change.c_str()).x>width-end-.6f*s)) {
+                textWrapped(ink,label+": "+value);
+                if (!change.empty()) textWrapped(tint,change);
+                return;
+            }
+            const auto pos=ImGui::GetCursorScreenPos();
+            if (stripe++%2==0)
+                draw->AddRectFilled(pos,{pos.x+width,pos.y+ImGui::GetTextLineHeightWithSpacing()},IM_COL32(70,80,74,45));
+            cell(pos,.3f*s,split,muted,label);
+            cell(pos,split,end-.3f*s,ink,value,true);
+            if (!change.empty()) cell(pos,end,width-.3f*s,tint,change,true);
+            ImGui::Dummy({width,ImGui::GetTextLineHeight()});
+        };
+        if (base) {
+            const auto pos=ImGui::GetCursorScreenPos();
+            const float width=ImGui::GetContentRegionAvail().x;
+            cell(pos,.3f*s,width*.48f,amber,"Comparison");
+            cell(pos,width*.48f,width*.76f-.3f*s,amber,"Item",true);
+            cell(pos,width*.76f,width-.3f*s,amber,"Change",true);
+            ImGui::Dummy({width,ImGui::GetTextLineHeight()});
+        }
+        if (base && r.kg>=0 && base->kg>=0) stat("Weight",r.weight,r.kg-base->kg," kg",true);
+        if (base && r.price>=0 && base->price>=0) stat("Value",r.cost,r.price-base->price,"",false);
+        if (!r.useTimes.empty()) {
+            section("Use: equipment lockout");
+            text(muted,"Stock estimate at normal speed");
+            for (const auto& [difficulty,duration]:r.useTimes) {
+                std::string line=difficulty+": "+duration;
+                if (base) for (const auto& [key,other]:base->useTimes)
+                    if (key==difficulty && duration!=other) line+=" (pinned: "+other+")";
+                ImGui::TextWrapped("%s",line.c_str());
+            }
+            ImGui::Separator();
+        }
+        if (!r.effectTime.empty()) {
+            section("Stock effect");
+            ImGui::TextWrapped("%s",r.effectTime.c_str());
+            ImGui::Separator();
+        }
+        std::set<std::string> shown, listed;
+        const browser::Stat* usedBy=nullptr;
+        auto renderList=[&](const std::string& kind,const std::string& title) {
+            struct Entry { std::string name; int idx=-1; };
+            std::vector<Entry> entries;
+            if (kind=="Attachment") {
+                size_t li=0;
+                for (const auto& a:r.stats) if (a.label==kind) {
+                    int idx=-1;
+                    while (li<r.lists.size() && r.lists[li].first!=kind) ++li;
+                    if (li<r.lists.size()) {
+                        auto it=data->ids.find(r.lists[li].second);
+                        if (it!=data->ids.end() && rows[it->second].item.name==a.display) { idx=it->second; ++li; }
+                    }
+                    entries.push_back({a.display,idx});
+                }
+            } else {
+                for (const auto& [k,id]:r.lists) if (k==kind) {
+                    auto it=data->ids.find(id);
+                    entries.push_back({it!=data->ids.end()?rows[it->second].item.name:id,
+                                       it!=data->ids.end()?it->second:-1});
+                }
+            }
+            if (entries.empty()) return false;
+            section(title+"  ("+number(int(entries.size()))+")");
+            const float height=std::round(1.75f*s);
+            const int visible=std::min<int>(int(entries.size()),6);
+            const float pad=std::ceil(.2f*s);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(pad,pad));
+            ImGui::BeginChild(title.c_str(),{0,float(visible)*height+2*pad},ImGuiChildFlags_Borders);
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(0,0));
+            const float width=ImGui::GetContentRegionAvail().x;
+            for (int i=0;i<int(entries.size());++i) {
+                const auto& e=entries[i];
+                const auto p=ImGui::GetCursorScreenPos();
+                ImGui::PushID(e.idx>=0?e.idx:-1-i);
+                const bool clicked=e.idx>=0 && ImGui::InvisibleButton("entry",{width,height});
+                if (e.idx<0) ImGui::Dummy({width,height});
+                const bool over=e.idx>=0 && ImGui::IsItemHovered();
+                if (over || i%2==0)
+                    ImGui::GetWindowDrawList()->AddRectFilled(p,{p.x+width-1,p.y+height},
+                        over?hover:IM_COL32(70,80,74,45));
+                const auto label=ImVec2(p.x,p.y+std::floor((height-ImGui::GetFontSize())*.5f));
+                if (e.idx>=0) thumbnail(icons,rows[e.idx].item,p,0,s,height);
+                cell(label,e.idx>=0?2*s:.2f*s,width-.2f*s,e.idx>=0?ink:muted,e.name);
+                if (clicked) {
+                    browser::Location next;
+                    next.mode=v.mode;
+                    next.locked=e.idx;
+                    std::snprintf(next.query,sizeof next.query,"%s",rows[e.idx].id.c_str());
+                    b.visit(next);
+                }
+                ImGui::PopID();
+            }
+            ImGui::PopStyleVar();
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            return true;
+        };
+        // Missing configuration fields are not zero-valued effects.
+        const bool inventoryStats=r.inventoryStart>=0;
+        if (r.inventoryStart>0) section("Game stats");
+        for (int i=0;i<int(r.stats.size());++i) {
+            if (i==r.inventoryStart) {
+                if (i) ImGui::Separator();
+                section("Inventory and value");
+            }
+            const auto& a=r.stats[i];
+            if (base && a.label=="Slot") {
+                for (const auto& old:base->stats)
+                    if (old.label==a.label && old.display!=a.display)
+                        text(muted,"Pinned slot: "+old.display);
+            }
+            double diff=0;
+            if (base && a.numeric) {
+                diff=inventoryStats ? 0 : a.value;
+                for (const auto& old:base->stats)
+                    if (a.label==old.label) diff=old.numeric && a.unit==old.unit ? a.value-old.value : 0;
+            }
+            if (a.label=="Used by") { usedBy=&a; shown.insert(a.label); continue; }
+            if (a.label=="Ammunition" || a.label=="Attachment") {
+                if (!listed.count(a.label)) {
+                    listed.insert(a.label);
+                    if (renderList(a.label,a.label=="Ammunition"?"Ammunition types":"Attachments")) {
+                        shown.insert(a.label);
+                        continue;
+                    }
+                    listed.erase(a.label);
+                } else { shown.insert(a.label); continue; }
+            }
+            stat(a.label,a.display,diff,a.unit,a.lower);
+            shown.insert(a.label);
+        }
+        if (base && !inventoryStats) for (const auto& old:base->stats)
+            if (old.numeric && !shown.count(old.label)) stat(old.label,"0"+old.unit,-old.value,old.unit,old.lower);
+        if (base || !r.stats.empty()) ImGui::Separator();
+        ImGui::TextWrapped("%s",r.item.description.empty()?"No description available.":r.item.description.c_str());
+        for (const auto& note:r.details) { ImGui::Spacing(); ImGui::TextWrapped("%s",note.c_str()); }
+        if (!r.recipes.empty() && ImGui::Button("View full recipe chain",{-1,1.65f*s})) {
+            b.chainRoot=index;
+            b.routes=data->defaults;
+            b.folded.clear();
+            openChain=true;
+        }
+        renderList("Ingredients","Needed for Transmutation");
+        renderList("Products","Used in Transmutation For");
+        if (usedBy) {
+            ImGui::Separator();
+            if (!renderList("Used by","Used by")) {
+                text(amber,usedBy->label);
+                textWrapped(muted,usedBy->display);
+            }
+        }
+    }
+    ImGui::EndChild();
+    const bool inspecting=b.chainRoot>=0 && observing;
+    if (inspecting) request(now);
+    recipeWindow(b,*data,icons,s,heading,openChain,radius_,inspecting?now:0);
+    if (inspecting && b.chainRoot<0) {
+        b.chart={};
+        request(0);
+    }
+    return true;
+}
+
+bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Status& status, notes::Changes& changes, bool showArtifacts, bool showItems) {
+    if (observing && !showItems) request(now,showArtifacts);
+    auto next = showItems ? nullptr : read(now);
     if (!loaded_ && status.result.load()==notes::Result::Ready) {
         std::string bytes;
         uint32_t ticket = 0;
@@ -1738,7 +2550,7 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
         search_.seconds=quality_==1 ? 5 : quality_==2 ? 30 : 0;
         search_.update(plan_,now);
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_F24,false)) {
+    if (!showItems && ImGui::IsKeyPressed(ImGuiKey_F24,false)) {
         if (!confirmation().empty()) confirm(false,now);
         else if (review_) review_.reset();
         else if (reorder_ || drag_.limit || !dial_.row.section.empty()) { cancel_drag(); ImGui::ClearActiveID(); }
@@ -1782,10 +2594,19 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
     // Cover the previous native page, including its captions and map.
     ImGui::SetNextWindowBgAlpha(1.f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
-    ImGui::Begin("##Stashes",nullptr,plain);
+    ImGui::Begin(showItems ? "##Items" : "##Stashes",nullptr,plain);
     ImGui::PopStyleVar();
     icons.background(w,h);
     ImGui::PushStyleColor(ImGuiCol_ChildBg,IM_COL32(0,0,0,0));
+    if (showItems) {
+        const bool keep=items(w,h,s,heading,status,changes,now);
+        ImGui::PopStyleColor();
+        ImGui::End();
+        ImGui::PopItemFlag();
+        ImGui::PopFont();
+        style=saved;
+        return keep;
+    }
     if (!observing) {
         text(amber,"Stashes unavailable: the game inventory reader could not be verified.");
     } else if (!data_) {

@@ -126,7 +126,7 @@ bool Graphics::draw_wiki(IDirect3DDevice9& device, const Frame& frame, uint64_t 
 }
 
 bool Graphics::draw_notes(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
-                          const wiki::Cursor& cursor, const Status& status, Requests& requests, bool showStashes, bool artifacts) {
+                          const wiki::Cursor& cursor, const Status& status, Requests& requests, bool showStashes, bool artifacts, bool items) {
     if (!init(device)) return false;
     ContextScope scope(context_);
     editing_ = true;
@@ -136,8 +136,8 @@ bool Graphics::draw_notes(IDirect3DDevice9& device, const Frame& frame, uint64_t
     io.MouseDrawCursor = false;
     io.AddMousePosEvent(cursor.x*frame.width/1024, cursor.y*frame.height/768);
     ImGui::NewFrame();
-    stashes.icons.upload(device,showStashes || artifacts);
-    const bool keep = (showStashes || artifacts) ? stashes.draw(now,notebook.face,notebook.heading,status.stashNames,requests.stashNames,artifacts)
+    stashes.icons.upload(device,showStashes || artifacts || items);
+    const bool keep = (showStashes || artifacts || items) ? stashes.draw(now,notebook.face,notebook.heading,status.stashNames,requests.stashNames,artifacts,items)
                                   : notebook.draw(status.notebook, requests.notebook,stashes.icons);
     ImGui::Render();
     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
@@ -175,14 +175,14 @@ void Graphics::cancel_editor_mouse() {
     ImGui::GetIO().ClearInputMouse();
 }
 
-void Graphics::notes_mouse(float x, float y, unsigned offset, LONG data, bool artifacts) {
+void Graphics::notes_mouse(float x, float y, unsigned offset, LONG data, bool forwardRight) {
     if (!editing_) return;
     ContextScope scope(context_);
     auto& io = ImGui::GetIO();
     io.AddMousePosEvent(x,y);
     if (offset==8 && !stashes.wheel(data)) io.AddMouseWheelEvent(0,float(data)/WHEEL_DELTA);
     if (offset==12) io.AddMouseButtonEvent(0,(data & 128)!=0);
-    if (artifacts && offset==13) io.AddMouseButtonEvent(ImGuiMouseButton_Right,(data & 128)!=0);
+    if (forwardRight && offset==13) io.AddMouseButtonEvent(ImGuiMouseButton_Right,(data & 128)!=0);
 }
 
 void Graphics::draw_decay_hud(IDirect3DDevice9& device, const Frame& frame, uint64_t now,

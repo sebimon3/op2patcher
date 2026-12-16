@@ -175,7 +175,7 @@ void render_pda(void* window, void(*children)(void*), wiki::Pda& pda) {
     pdaDraw = {};
     wikiDrawn = false;
     if (!ready.load(std::memory_order_acquire)) return children(window);
-    bool active = false, eligible = false, editing = false, stashes = false, artifacts = false;
+    bool active = false, eligible = false, editing = false, stashes = false, artifacts = false, items = false;
     int selection = -1;
     wiki::Cursor previous{};
     {
@@ -189,11 +189,13 @@ void render_pda(void* window, void(*children)(void*), wiki::Pda& pda) {
         editing = runtime.reader.editing();
         stashes = runtime.reader.showingStashes;
         artifacts = runtime.reader.showingArtifacts;
+        items = runtime.reader.showingItems;
         View view{};
         uint32_t ticket = 0;
         // A concurrent settings publication must not hide a running tab.
         if (runtime.status->view.read(view,ticket))
-            runtime.pdaTabs = view.runningPatches & (PdaNotes | PdaWiki | PdaStashes | PdaArtifacts);
+            runtime.pdaTabs = view.runningPatches & (PdaNotes | PdaWiki | PdaStashes | PdaArtifacts | PdaItems);
+        pda.showItems = (runtime.pdaTabs & PdaItems)!=0;
         pda.showArtifacts = (runtime.pdaTabs & PdaArtifacts)!=0;
         pda.showStashes = (runtime.pdaTabs & PdaStashes)!=0;
         pda.showNotes = (runtime.pdaTabs & PdaNotes)!=0;
@@ -211,14 +213,15 @@ void render_pda(void* window, void(*children)(void*), wiki::Pda& pda) {
     // No engine callbacks under callbackLock. A selection can only be used
     // on the next verified draw, before any child iterators are live.
     if (!eligible || !pda.inspect(static_cast<BYTE*>(window)) || (active && stashes && !pda.showStashes) ||
-        (active && artifacts && !pda.showArtifacts) || !pda.locate(active || selection >= 0))
+        (active && artifacts && !pda.showArtifacts) || (active && items && !pda.showItems) ||
+        !pda.locate(active || selection >= 0))
         return children(window);
     if (selection >= 0) {
         if (pda.accepts(previous,selection)) pda.select(selection);
         // A tab change may replace the active child. Revalidate before drawing.
         if (!pda.inspect(static_cast<BYTE*>(window)) || !pda.locate(false)) return children(window);
     }
-    pda.draw(window,children,active,editing,stashes,artifacts);
+    pda.draw(window,children,active,editing,stashes,artifacts,items);
     if (active && editing && !runtime.graphics.notebook.heading) {
         auto* device = wiki::Pda::get<IDirect3DDevice9*>(reinterpret_cast<BYTE*>(wikiEngine),0x14b900);
         try {
@@ -302,7 +305,7 @@ void draw_before_cursor(BYTE* widget) noexcept {
                     runtime.reader.cursor = pdaDraw;
                     if (runtime.reader.editing()) {
                         wikiDrawn = runtime.graphics.draw_notes(*device,frame,now,pdaDraw,*runtime.status,*runtime.requests,
-                                                               runtime.reader.showingStashes,runtime.reader.showingArtifacts);
+                                                               runtime.reader.showingStashes,runtime.reader.showingArtifacts,runtime.reader.showingItems);
                     } else {
                         wiki::Offer offer{};
                         uint32_t ticket = 0;
@@ -554,7 +557,7 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
     const auto inputCount = discardMouse ? 0u : *count;
     *count = static_cast<DWORD>(runtime.pending[index].drain(events, capacity));
     if (openReader && input_open()) {
-        runtime.reader.open(float(runtime.frame.width), float(runtime.frame.height), cursor.over_notes(),cursor.over_stashes(),cursor.over_artifacts());
+        runtime.reader.open(float(runtime.frame.width), float(runtime.frame.height), cursor.over_notes(),cursor.over_stashes(),cursor.over_artifacts(),cursor.over_items());
     } else if (runtime.reader.active && input_open()) {
         for (size_t i = 0; i < inputCount; ++i) {
             const auto& e = original[i];
@@ -567,14 +570,14 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
                 reader.pressing = down;
                 if (down && cursor.over_tab()) {
                     if (reader.showingNotes!=cursor.over_notes() || reader.showingStashes!=cursor.over_stashes() ||
-                        reader.showingArtifacts!=cursor.over_artifacts()) {
+                        reader.showingArtifacts!=cursor.over_artifacts() || reader.showingItems!=cursor.over_items()) {
                         const auto saved = cursor;
                         if (reader.showingNotes) runtime.graphics.notebook.flush(runtime.requests->notebook);
                         runtime.graphics.close();
                         reader.close();
                         runtime.requests->wikiFrame.store(0);
                         reader.cursor = saved;
-                        reader.open(float(runtime.frame.width),float(runtime.frame.height),saved.over_notes(),saved.over_stashes(),saved.over_artifacts());
+                        reader.open(float(runtime.frame.width),float(runtime.frame.height),saved.over_notes(),saved.over_stashes(),saved.over_artifacts(),saved.over_items());
                         reader.pressing = true;
                     }
                     continue;
@@ -587,7 +590,7 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
             if (reader.editing()) {
                 if (source==Device::Mouse)
                     runtime.graphics.notes_mouse(cursor.x*runtime.frame.width/1024,cursor.y*runtime.frame.height/768,
-                                                 e.offset,static_cast<LONG>(e.data),reader.showingArtifacts);
+                                                 e.offset,static_cast<LONG>(e.data),reader.showingArtifacts || reader.showingItems);
                 else runtime.graphics.notes_key(e.offset,down,runtime.keyboardLayout,now);
             } else if (!(source==Device::Mouse ? reader.mouse(e.offset,static_cast<LONG>(e.data))
                                                : reader.key(e.offset,down,runtime.keyboardLayout))) {

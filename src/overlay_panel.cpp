@@ -224,6 +224,8 @@ void Panel::draw_pda(bool busy) {
     text_wrapped("Search nearby rucksacks. Quick Stash deposits excess items and restocks from list-mode bags. Names, order, tags and pack targets are saved in stashes.json.");
     draw_startup_checkbox(busy, PdaArtifacts, "PDA Artifacts (experimental)");
     text_wrapped("Inspect belt resistances, plan combinations and retrieve missing artifacts from nearby list-mode bags.");
+    draw_startup_checkbox(busy, PdaItems, "PDA Items (experimental)");
+    text_wrapped("Browse item descriptions, compare stats and bookmark favorites. Read-only; may contain spoilers.");
 }
 
 void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {

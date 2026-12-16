@@ -61,7 +61,8 @@ static bool bounded_json(const std::string& bytes) {
 }
 
 std::string StashNames::encode() const {
-    std::string s = std::string("{\n  \"version\": ")+(excludedArtifacts.empty()?"2":"3")+",\n  \"rucksacks\": {";
+    const bool items=skipItemWarning || !favoriteItems.empty();
+    std::string s = std::string("{\n  \"version\": ")+(items?"4":excludedArtifacts.empty()?"2":"3")+",\n  \"rucksacks\": {";
     bool first = true;
     for (const auto& [key,label] : labels) {
         if (!first) s += ',';
@@ -80,11 +81,20 @@ std::string StashNames::encode() const {
     add("order",order);
     add("tags",tags);
     add("targets",targets);
-    if (!excludedArtifacts.empty()) {
+    if (items || !excludedArtifacts.empty()) {
         s += "\n  },\n  \"excludedArtifacts\": [";
         for (const auto& key : excludedArtifacts) {
             if (s.back()!='[') s += ',';
             s += "\n    "+json_quote(key);
+        }
+        if (items) {
+            s += "\n  ],\n  \"skipItemWarning\": ";
+            s += skipItemWarning ? "true" : "false";
+            s += ",\n  \"favoriteItems\": [";
+            for (const auto& key : favoriteItems) {
+                if (s.back()!='[') s += ',';
+                s += "\n    "+json_quote(key);
+            }
         }
         return s + "\n  ]\n}\n";
     }
@@ -99,8 +109,16 @@ bool StashNames::load(const std::string& bytes) {
         !field(root,"rucksacks",JsonValue::Object)) return false;
     StashNames next;
     const auto version = root.find("version")->number;
-    if ((version==2 && root.object.size()==5) || (version==3 && root.object.size()==6)) {
-        if (version==3) {
+    if ((version==2 && root.object.size()==5) || (version==3 && root.object.size()==6) ||
+        (version==4 && root.object.size()==8)) {
+        if (version==4) {
+            if (!field(root,"skipItemWarning",JsonValue::Bool) || !field(root,"favoriteItems",JsonValue::Array)) return false;
+            next.skipItemWarning=root.boolean_value("skipItemWarning");
+            for (const auto& v : root.find("favoriteItems")->array)
+                if (v.type!=JsonValue::String || v.text.empty() || !valid_text(v.text,128) ||
+                    !next.favoriteItems.insert(v.text).second) return false;
+        }
+        if (version>=3) {
             if (!field(root,"excludedArtifacts",JsonValue::Array)) return false;
             for (const auto& v : root.find("excludedArtifacts")->array)
                 if (v.type!=JsonValue::String || v.text.empty() || !valid_text(v.text,192) ||

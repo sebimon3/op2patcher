@@ -497,7 +497,7 @@ namespace patcher {
         const bool thirdPersonCandidate = selected_type("third_person");
         const bool headBobCandidate = selected_type("zero_head_bob");
         const bool loadingCandidate = selected_type(loading::patchId);
-        const bool stashCandidate = selected_type("pda_stashes") || selected_type("pda_artifacts");
+        const bool stashCandidate = selected_type("pda_stashes") || selected_type("pda_artifacts") || selected_type("pda_items");
         const bool notesCandidate = selected_type("pda_notes") || stashCandidate;
         const bool pdaCandidate = selected_type("pda_wiki") || notesCandidate;
         const bool loadingHooks = loadingCandidate || notesCandidate;
@@ -753,7 +753,7 @@ namespace patcher {
                 deferred.push_back(&def);
             } else if (type == "keyboard_layout" || type == "third_person" || type == "zero_head_bob" ||
                        type == quickload::patchId || type == loading::patchId || type == "pda_wiki" || type == "pda_notes" ||
-                       type == "pda_stashes" || type == "pda_artifacts" || type == "fix_clipped_cursor" ||
+                       type == "pda_stashes" || type == "pda_artifacts" || type == "pda_items" || type == "fix_clipped_cursor" ||
                        type == "source_air_strafing" || type == "source_bunny_hopping" ||
                        type == "source_hold_to_hop" || type == artifactdecay::patchId) {
                 // Verified startup patches are installed outside this loop.

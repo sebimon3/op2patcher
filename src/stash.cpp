@@ -1,4 +1,5 @@
 #include "stash.h"
+#include "item_browser.h"
 #include <windows.h>
 #include <atomic>
 #include <charconv>
@@ -193,6 +194,322 @@ bool effects(std::string_view text, Resistances& values) {
     return false;
 }
 } // namespace
+
+namespace browser {
+std::string weightText(double kg, bool difference) {
+    char buf[64];
+    const auto result=std::to_chars(buf,buf+sizeof buf,kg,std::chars_format::fixed,2);
+    if (result.ec!=std::errc{}) return {};
+    auto end=result.ptr;
+    while (end>buf && end[-1]=='0') --end;
+    if (end>buf && end[-1]=='.') --end;
+    std::string value(buf,end);
+    if (value=="-0") value="0";
+    if (difference && value=="0") return {};
+    if (difference && kg>0) value.insert(0,"+");
+    return value+" kg";
+}
+namespace {
+std::atomic<bool> requested{false};
+std::atomic<int> indexed{0};
+std::shared_ptr<Catalog> building;
+std::shared_ptr<const Catalog> complete;
+size_t totalBytes=0;
+
+bool numeric(std::string_view input,double& value,std::string& unit) {
+    if (!input.empty() && input.front()=='+') input.remove_prefix(1);
+    const auto end=input.data()+input.size();
+    const auto result=std::from_chars(input.data(),end,value);
+    if (result.ec!=std::errc{} || !std::isfinite(value)) return false;
+    unit.assign(result.ptr,end);
+    return true;
+}
+void decode_row(std::string_view line) {
+    std::vector<std::string_view> f;
+    for (;;) {
+        auto pos=line.find('\t');
+        f.push_back(line.substr(0,pos));
+        if (pos==line.npos) break;
+        line.remove_prefix(pos+1);
+    }
+    // Display-only section keys can contain Cyrillic. Keep transfer IDs ASCII-only.
+    const auto id=translated(f[0]);
+    if (f.size()<11 || f.size()>512 || id.empty() || id.size()>128 || building->rows.size()>=32768 ||
+        !building->ids.emplace(id,int(building->rows.size())).second)
+        throw std::invalid_argument("Invalid item catalog row");
+    auto& r=building->rows.emplace_back();
+    auto& item=r.item;
+    r.id=id;
+    item.name=f[1].empty() ? r.id : translated(f[1]);
+    item.description=translated(f[2]);
+    r.category=translated(f[3]);
+    building->categories.insert(r.category);
+    if (!number(f[4],item.x,0,162) || !number(f[5],item.y,0,80) ||
+        !number(f[6],item.width,1,163-item.x) || !number(f[7],item.height,1,81-item.y))
+        item.width=item.height=0;
+    r.technical=f[10]=="1" || !item.width;
+    std::string unit;
+    if (numeric(f[8],r.kg,unit)) r.weight=weightText(r.kg);
+    if (numeric(f[9],r.price,unit)) r.cost=std::string(f[9]);
+    for (size_t i=11;i<f.size();++i) {
+        auto field=f[i];
+        if (field.size()<3 || field[1]!=':') continue;
+        auto content=field.substr(2);
+        if (field=="G:inventory") r.inventoryStart=int(r.stats.size());
+        if (field[0]=='E') r.effectTime=translated(content);
+        if (field[0]=='U') {
+            const auto eq=content.rfind('=');
+            if (eq!=content.npos && eq && eq+1<content.size())
+                r.useTimes.emplace_back(translated(content.substr(0,eq)),translated(content.substr(eq+1)));
+        }
+        if (field[0]=='T') r.details.push_back(translated(content));
+        if (field[0]=='C') {
+            const auto bar=content.find('|');
+            if (!bar || bar==content.npos) continue;
+            auto& recipe=r.recipes.emplace_back();
+            const auto last=content.rfind('|');
+            recipe.info=translated(content.substr(bar+1,last-bar-1));
+            // Catalog format: localized zone name / duration / nominal chance.
+            if (const auto end=recipe.info.find(" / ");end!=std::string::npos) {
+                recipe.anomaly=recipe.info.substr(0,end);
+                auto& name=recipe.anomaly;
+                if (name.size()>=2 && name.front()=='"' && name.back()=='"')
+                    name=name.substr(1,name.size()-2);
+            }
+            int chance;
+            if (last>bar && number(content.substr(last+1),chance,0,100)) recipe.chance=chance;
+            auto ids=content.substr(0,bar);
+            while (!ids.empty()) {
+                const auto comma=ids.find(',');
+                recipe.inputs.push_back(translated(ids.substr(0,comma)));
+                if (comma==ids.npos) break;
+                ids.remove_prefix(comma+1);
+            }
+        }
+        if (field[0]=='L') {
+            const auto eq=content.rfind('=');
+            if (eq!=content.npos && eq && eq+1<content.size())
+                r.lists.emplace_back(translated(content.substr(0,eq)),translated(content.substr(eq+1)));
+        }
+        if (field[0]!='S') continue;
+        const bool lower=content.front()=='-';
+        if (lower) content.remove_prefix(1);
+        auto equal=content.find('=');
+        if (!equal || equal==content.npos) continue;
+        auto& stat=r.stats.emplace_back();
+        stat.lower=lower;
+        stat.label=translated(content.substr(0,equal));
+        stat.display=translated(content.substr(equal+1));
+        stat.numeric=numeric(stat.display,stat.value,stat.unit);
+        if (stat.numeric && stat.unit==" kg") stat.display=weightText(stat.value);
+        building->fields.insert(stat.label);
+    }
+}
+}
+void request(bool active) { requested.store(active); }
+int progress() { return indexed.load(); }
+std::shared_ptr<const Catalog> catalog() { return std::atomic_load(&complete); }
+bool due() { return requested.load() && progress()>=0 && !catalog(); }
+void restart() {
+    building=std::make_shared<Catalog>();
+    indexed.store(0);
+    totalBytes=0;
+}
+void fail() { building.reset(); indexed.store(-1); }
+static void preferredRecipes(Catalog& data) {
+    // Offline minimum base-unit count, then fewest steps, then catalog order.
+    // Only use the precomputed route indexes for the matching ordered input graph.
+    uint64_t hash=14695981039346656037ull;
+    auto add=[&](std::string_view s) {
+        for (unsigned char c:s) hash=(hash^c)*1099511628211ull;
+    };
+    for (const auto& [key,id]:data.ids) for (const auto& recipe:data.rows[id].recipes) {
+        add(key); add(":");
+        for (size_t i=0;i<recipe.inputs.size();++i) {
+            if (i) add(",");
+            add(recipe.inputs[i]);
+        }
+        add(";");
+    }
+    if (hash!=0xc4ac032d410dc046ull) return;
+    for (auto key:{"af_ameba_slime","af_ameba_slug","af_gold_fish","af_night_star",
+                   "af_rusty_kristall","af_soul"})
+        data.defaults.emplace(data.ids.at(key),1);
+}
+void append(const char* bytes,size_t length) {
+    if (!bytes || !building || length>4*1024*1024 || (totalBytes+=length)>32*1024*1024)
+        return fail();
+    if (!length) {
+        if (building->rows.empty()) return fail();
+        preferredRecipes(*building);
+        std::atomic_store(&complete,std::shared_ptr<const Catalog>(std::move(building)));
+        return;
+    }
+    std::string_view chunk(bytes,length);
+    while (!chunk.empty()) {
+        auto end=chunk.find('\n');
+        if (end) decode_row(chunk.substr(0,end));
+        if (end==chunk.npos) break;
+        chunk.remove_prefix(end+1);
+    }
+    indexed.store(int(building->rows.size()));
+}
+bool Chain::resolve(const Catalog& data,int root,const std::map<int,int>& routes,bool expected) {
+    *this={};
+    std::set<int> path;
+    auto expand=[&](auto&& self,int index,int depth,double demand)->bool {
+        if (depth>32 || nodes.size()>=8192 || index<0 || index>=int(data.rows.size()) ||
+            !path.insert(index).second) return false;
+        const auto& recipes=data.rows[index].recipes;
+        const auto choice=routes.find(index);
+        const int route=choice==routes.end()?0:choice->second;
+        nodes.push_back({index,depth,route});
+        if (recipes.empty()) materials[index]+=demand;
+        else {
+            if (route<0 || route>=int(recipes.size())) return false;
+            ++steps;
+            const auto& recipe=recipes[route];
+            known=known && recipe.chance>=0;
+            // af_select_result succeeds on 0..chance inclusive. A failed
+            // parent consumes a fresh set of inputs, including subrecipes.
+            const double n=expected && recipe.chance>=0 ? demand*101.0/(recipe.chance+1) : demand;
+            attempts+=n;
+            failures+=n-demand;
+            auto& card=cards[index];
+            card.route=route;
+            card.depth=std::max(card.depth,depth);
+            card.demand+=demand;
+            card.attempts+=n;
+            if (card.inputs.empty()) for (const auto& id:recipe.inputs) {
+                auto it=data.ids.find(id);
+                if (it==data.ids.end()) return false;
+                card.inputs.push_back(it->second);
+            }
+            for (int id:card.inputs) if (!self(self,id,depth+1,n)) return false;
+        }
+        path.erase(index);
+        return true;
+    };
+    return expand(expand,root,0,1.0);
+}
+
+void Supplies::update(std::shared_ptr<const Snapshot> stock,int range,const Catalog& catalog,const Chain& chain) {
+    if (!stock || chain.nodes.empty()) { *this={}; return; }
+    const int goal=chain.nodes.front().index;
+    std::map<int,int> selected;
+    for (const auto& [id,c]:chain.cards) selected.emplace(id,c.route);
+    if (stock==snapshot && range==radius && goal==root && selected==routes) return;
+    *this={};
+    if (!chain.cards.count(goal)) return;
+    std::vector<int> order;
+    for (const auto& [id,c]:chain.cards) {
+        if (c.inputs.empty()) return;
+        order.push_back(id);
+    }
+    std::sort(order.begin(),order.end(),[&](int a,int b) {
+        return chain.cards.at(a).depth<chain.cards.at(b).depth;
+    });
+    snapshot=std::move(stock);
+    radius=range;
+    root=goal;
+    routes=std::move(selected);
+    std::set<int> nearby;
+    for (auto& [bag,p]:snapshot->positions)
+        if (bag>0 && snapshot->distance(bag)<=radius) nearby.insert(bag);
+    bags=int(nearby.size());
+    std::map<int,int64_t> have;
+    int limit=0;
+    for (const auto& row:snapshot->rows) {
+        if (!nearby.count(row.bag)) continue;
+        auto it=catalog.ids.find(row.section);
+        if (it==catalog.ids.end() || it->second==root) continue;
+        if (chain.cards.count(it->second) || chain.materials.count(it->second)) {
+            have[it->second]+=row.count;
+            limit+=row.count;
+        }
+    }
+    // Visit each producer after ALL its consumers. Pool their needs before
+    // spending existing copies; only the shortfall needs crafting. Both
+    // stock (1e9) and the expanded graph (8192 nodes) are bounded.
+    auto shortage=[&](int n) {
+        std::map<int,int64_t> need{{root,n}};
+        for (int id:order) {
+            const auto make=need[id]-have[id];
+            if (make>0) for (int input:chain.cards.at(id).inputs) need[input]+=make;
+        }
+        std::map<int,int64_t> result;
+        for (auto [id,count]:need)
+            if (!chain.cards.count(id) && count>have[id]) result.emplace(id,count-have[id]);
+        return result;
+    };
+    while (capacity<limit) {
+        int n=(capacity+limit+1)/2;
+        if (shortage(n).empty()) capacity=n;
+        else limit=n-1;
+    }
+    missing=shortage(capacity+1);
+}
+void Browser::visit(const Location& next) {
+    if (back.size()>=64) back.erase(back.begin());
+    back.push_back(view);
+    forward.clear();
+    view=next;
+    hovered=-1;
+    dirty=restore=true;
+}
+void Browser::navigate(bool previous) {
+    auto& from=previous ? back : forward;
+    if (from.empty()) return;
+    (previous ? forward : back).push_back(view);
+    view=from.back();
+    from.pop_back();
+    hovered=-1;
+    dirty=restore=true;
+}
+const Stat* Location::matchingStat(const Record& r) const {
+    for (const auto& s:r.stats)
+        if (s.label==field && (!sign || (s.numeric && (sign==1 ? s.value>0 : s.value<0)))) return &s;
+    return nullptr;
+}
+
+void Browser::filter(const Catalog& data,const std::set<std::string>& favorites) {
+    matches.clear();
+    if (view.field.empty() && view.sort==Location::selectedStat) view.sort=0;
+    const bool byStat=view.sort==Location::selectedStat;
+    std::vector<const Stat*> keys(byStat?data.rows.size():0);
+    Search search(view.query);
+    for (int i=0;i<int(data.rows.size());++i) {
+        const auto& r=data.rows[i];
+        if ((!view.category.empty() && r.category!=view.category) ||
+            (view.favorites && !favorites.count(r.id)) ||
+            (view.technical && (view.technical==2)!=r.technical)) continue;
+        if (!view.field.empty()) {
+            const auto* stat=view.matchingStat(r);
+            if (!stat) continue;
+            if (byStat) keys[i]=stat;
+        }
+        if (view.query[0] && !search.matches(view.descriptions ? r.item.name+" "+r.item.description : r.item.name,r.id)) continue;
+        matches.push_back(i);
+    }
+    std::sort(matches.begin(),matches.end(),[&](int i,int j) {
+        if (byStat) {
+            const auto& x=*keys[view.reverse?j:i];
+            const auto& y=*keys[view.reverse?i:j];
+            if (x.numeric!=y.numeric) return x.numeric;
+            if (x.numeric && x.value!=y.value) return x.value<y.value;
+            if (!x.numeric && x.display!=y.display) return x.display<y.display;
+        }
+        const auto& a=data.rows[view.reverse?j:i];
+        const auto& b=data.rows[view.reverse?i:j];
+        if (view.sort==1 && a.category!=b.category) return a.category<b.category;
+        if (view.sort==2 && a.kg!=b.kg) return a.kg<b.kg;
+        if (view.sort==3 && a.price!=b.price) return a.price<b.price;
+        if (view.sort==4) return a.id<b.id;
+        return std::tie(a.item.name,a.id)<std::tie(b.item.name,b.id);
+    });
+    dirty=false;
+}
+} // namespace browser
 
 double Point::distance(const Point& p) const {
     return std::hypot(double(x-p.x),double(y-p.y),double(z-p.z))*.01;

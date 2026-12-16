@@ -35,6 +35,7 @@ struct Pda {
     float sx = 0, sy = 0, gap = 0;
     bool showWiki = false, showNotes = false, showStashes = false;
     bool showArtifacts = false;
+    bool showItems = false;
 
     template<class T> static T get(const BYTE* obj, size_t offset) {
         T value;
@@ -103,7 +104,11 @@ struct Pda {
             strip.artifacts = {};
             showArtifacts = false;
         }
-        return showWiki || showNotes || showStashes || showArtifacts;
+        if (showItems && !append(strip.items,"Items")) {
+            strip.items = {};
+            showItems = false;
+        }
+        return showWiki || showNotes || showStashes || showArtifacts || showItems;
     }
 
     bool locate(bool active) {
@@ -128,7 +133,7 @@ struct Pda {
         if (index != strip.current) activate(control,index);
     }
 
-    void draw(void* window, void(*children)(void*), bool active, bool editing, bool stashes = false, bool artifacts = false) const {
+    void draw(void* window, void(*children)(void*), bool active, bool editing, bool stashes = false, bool artifacts = false, bool items = false) const {
         constexpr int last = Cursor::count-1;
         const auto caption = [&](int i, bool hovered) {
             return get<uint32_t>(buttons[i],hovered && buttons[i][0x12b] ? 0x124 : 0x118);
@@ -147,7 +152,7 @@ struct Pda {
             if (buttons[i][0x82]) put(text[i],0x88,colors[i]);
 
         const auto position = get<uint64_t>(indicator,9);
-        for (const auto& r : {strip.wiki,strip.notes,strip.stashes,strip.artifacts}) if (r.right > r.left) {
+        for (const auto& r : {strip.wiki,strip.notes,strip.stashes,strip.artifacts,strip.items}) if (r.right > r.left) {
             const float sign[2]{r.left,r.top + std::floor((r.bottom-r.top-11)*.5f)};
             drawSign(indicator,sign);
         }
@@ -167,9 +172,10 @@ struct Pda {
             out(font,(r.left+12+get<float>(buttons[last],0x1a8))*sx,y,"%s",name);
         };
         if (showWiki) label(strip.wiki,"Wiki",active && !editing);
-        if (showNotes) label(strip.notes,"Notes",active && editing && !stashes && !artifacts);
+        if (showNotes) label(strip.notes,"Notes",active && editing && !stashes && !artifacts && !items);
         if (showStashes) label(strip.stashes,"Stashes",active && stashes);
         if (showArtifacts) label(strip.artifacts,"Artifacts",active && artifacts);
+        if (showItems) label(strip.items,"Items",active && items);
         flush(font);
         put(font,alignment,style);
     }
