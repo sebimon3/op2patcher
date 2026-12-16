@@ -60,7 +60,7 @@ struct ArtifactPlan {
     Choice best{};
     int capacity = 0, limit = 0;
     size_t parent = 0, cursor = 0;
-    bool started = false, truncated = false;
+    bool started = false, truncated = false, preview = false;
     std::string problem;
     Resistances goals{};
     Modifiers wanted{};
@@ -157,8 +157,9 @@ struct ArtifactPlan {
         score(c);
         if (!c.excess && c<best) best=c;
     }
-    void begin(const Resistances& targets,const Modifiers& mods,const Active& enabled) {
+    void begin(const Resistances& targets,const Modifiers& mods,const Active& enabled,bool live=false) {
         if (!problem.empty() || !capacity) return;
+        preview=live;
         goals=targets;
         wanted=mods;
         active=enabled;
@@ -178,6 +179,27 @@ struct ArtifactPlan {
         consider(equipped);
         next.clear();
         next.reserve(192);
+        if (live) seed_preview();
+    }
+    // Give each slider tick a usable belt before the incremental search
+    // reaches deeper combinations. Bound work even for a large inventory.
+    void seed_preview() {
+        Choice current=frontier.front();
+        int budget=6144;
+        while (budget>0 && current.slots<capacity && current.deficit) {
+            Choice step=current;
+            for (int i=0;i<int(available.size()) && budget>0;++i,--budget) {
+                const auto& a=available[i];
+                if (!a.usable || current.slots+a.slots>capacity ||
+                    std::count(current.picks.begin(),current.picks.begin()+current.used,i)>=a.count) continue;
+                Choice candidate=current;
+                add(candidate,i);
+                consider(candidate);
+                if (candidate<step) step=candidate;
+            }
+            if (step.used==current.used) break;
+            current=step;
+        }
     }
     void prepare_swaps() {
         base={};

@@ -1221,7 +1221,7 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
         return;
     }
     constexpr const char* names[]={"Burn","Electric shock","Impact","Wound","Radiation resist","Telepathy",
-        "Chem. burn","Explosion","Bullet-proof","Secondary","Other"};
+        "Chem. burn","Explosion","Bullet-proof"};
     using Phase=ArtifactSearch::State;
     const auto& excluded=names_.excludedArtifacts;
     auto reset=[&]{search_.cancel(); p.reset(*data_,radius_,pool_,excluded);};
@@ -1271,7 +1271,7 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
             text(amber,item.name);
             if (a.bag>0) text(ink,label(a.bag)+"   x"+number(a.count)+" (estimated)");
             if (!a.usable) text(muted,"Excluded from planning");
-            for (int k=0;k<11;k++) if (a.values[k]) text(a.values[k]>0 ? green : amber,
+            for (int k=0;k<9;k++) if (a.values[k]) text(a.values[k]>0 ? green : amber,
                 std::string(names[k])+"  "+percent(a.values[k]));
             for (int k=0;k<9;k++) if (a.mods[k]) text((a.mods[k]>0)!=(k==exposure) ? green : amber,
                 std::string(scales[k].name)+"  "+modifier(k,a.mods[k]));
@@ -1376,13 +1376,43 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
         ImGui::EndChild();
         if (dirty_) reset();
     } else if (column==1) {
-        if (ImGui::RadioButton("Resistances",!modifiers_)) modifiers_=false;
+        if (ImGui::RadioButton("Resistances",!combined_ && !modifiers_)) combined_=modifiers_=false;
         ImGui::SameLine();
-        if (ImGui::RadioButton("Modifiers",modifiers_)) modifiers_=true;
-        text(muted,modifiers_ ? "Exposure: maximum   /   Others: minimum" :
+        if (ImGui::RadioButton("Modifiers",!combined_ && modifiers_)) { combined_=false; modifiers_=true; }
+        ImGui::SameLine();
+        ImGui::Checkbox("Both",&combined_);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show all stats instead of the guide.");
+        auto preview=[&] {
+            if (!instant_ || std::none_of(touched_.begin(),touched_.end(),[](bool v){return v;})) {
+                reset();
+                return;
+            }
+            search_.cancel();
+            showItem_=false;
+            p.begin(targets_,wanted_,touched_,true);
+        };
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Instant updates",&instant_)) {
+            if (instant_ && !p.started) preview();
+            else if (!instant_ && p.preview) reset();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Preview a belt as you adjust targets. Turn off to wait for Calculate.");
+        text(muted,combined_ || modifiers_ ? "Exposure: maximum   /   Others: minimum" :
             "Belt only   /   Limit "+number(belt.limit)+"%");
         const float w=ImGui::GetContentRegionAvail().x;
         const bool compare=p.started && (inspected_<0 || !showItem_);
+        if (!combined_ && modifiers_ && belt.catalog.empty()) {
+            text(amber,"Modifier data unavailable");
+            return;
+        }
+        // Header plus two lines each for nine resistances and nine modifiers.
+        const float rowSize=combined_ ? std::clamp(std::floor((ImGui::GetContentRegionAvail().y-5*s)/37)-1,8.f,s) : s;
+        if (combined_) {
+            ImGui::PushFont(nullptr,rowSize);
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(.3f*s,1));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(.24f*s,0));
+        }
         auto line=[&](int index,const std::string& label,const std::string& current,const std::string& after,
                       const std::string& item,ImU32 color=amber){
             auto pos=ImGui::GetCursorScreenPos();
@@ -1393,27 +1423,27 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
             if (icon) {
                 auto [x,y]=xy[index];
                 ImGui::GetWindowDrawList()->AddImage(reinterpret_cast<ImTextureID>(icons.stats()),pos,
-                    {pos.x+s,pos.y+s},{x/128.f,y/128.f},{(x+18)/128.f,(y+18)/128.f});
+                    {pos.x+rowSize,pos.y+rowSize},{x/128.f,y/128.f},{(x+18)/128.f,(y+18)/128.f});
             }
             cell(pos,icon ? 1.15f*s : 0,w*.36f,ink,label);
             cell(pos,w*.36f,w*.57f,muted,current,true);
             const bool harmful=after!="-" && (index==11+exposure ? after[0]=='+' : after[0]=='-');
             cell(pos,w*.57f,w*.79f,compare ? ink : harmful ? amber : green,after,true);
             cell(pos,w*.79f,w,color,item,true);
-            ImGui::Dummy({w,1.2f*s});
+            ImGui::Dummy({w,combined_ ? rowSize : 1.2f*s});
         };
         line(-1,"Type","Belt","Plan",compare ? "Change" : "Item");
-        if (modifiers_ && belt.catalog.empty()) {
-            text(amber,"Modifier data unavailable");
-            return;
-        }
-        for (int k=0;k<(modifiers_?9:11);k++) {
-            int index=modifiers_?11+k:k;
-            auto get=[&](const Resistances& r,const Modifiers& m)->int64_t{return modifiers_?m[k]:r[k];};
-            auto format=[&](int64_t v){return modifiers_?modifier(k,v):percent(int(v));};
+        const int end=combined_ || modifiers_ ? 20 : 9;
+        for (int index=combined_ || !modifiers_ ? 0 : 11;index<end;index++) {
+            // Preserve native vector indices; the catalog defines only 0..8.
+            if (index==9 || index==10) continue;
+            const bool mod=index>=11;
+            if (mod && belt.catalog.empty()) { text(amber,"Modifier data unavailable"); break; }
+            const int k=mod ? index-11 : index;
+            auto get=[&](const Resistances& r,const Modifiers& m)->int64_t{return mod?m[k]:r[k];};
+            auto format=[&](int64_t v){return mod?modifier(k,v):percent(int(v));};
             const auto item=inspected_<0 ? 0 : get(p.available[inspected_].values,p.available[inspected_].mods);
             const auto current=get(belt.totals,belt.mods), achieved=get(p.best.effects,p.best.mods);
-            if (!modifiers_ && k>=9 && !item && !current && !achieved && !touched_[index]) continue;
             const auto change=achieved-current;
             const bool better=index==11+exposure ? change<0 : change>0;
             const ImU32 tint=!change ? muted : better ? green : IM_COL32(232,137,112,255);
@@ -1422,16 +1452,16 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
                 if (auto i=value.find(".00");i!=std::string::npos) value.erase(i,3);
                 if (ImGui::CalcTextSize(value.c_str()).x>w*.20f) {
                     char buf[40];
-                    const double units=double(v)/(modifiers_?100.:10000.);
+                    const double units=double(v)/(mod?100.:10000.);
                     const bool large=std::abs(units)>=1000000;
                     std::snprintf(buf,sizeof buf,"%+.1f%s%s",units/(large?1000000:1000),large?"M":"k",
-                        modifiers_?scales[k].unit:"%");
+                        mod?scales[k].unit:"%");
                     value=buf;
                 }
                 return value;
             };
             const auto difference=change ? compact(change) : "-";
-            line(index,modifiers_?scales[k].name:names[k],compact(current),p.started ? compact(achieved) : "-",
+            line(index,mod?scales[k].name:names[k],compact(current),p.started ? compact(achieved) : "-",
                 compare ? difference : item ? compact(item) : "-",compare ? tint : amber);
             if (p.started && ImGui::IsItemHovered()) {
                 ImGui::BeginTooltip();
@@ -1441,11 +1471,11 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
                 ImGui::EndTooltip();
             }
             ImGui::PushID(index);
-            const int maxTick=modifiers_?scales[k].ticks():belt.limit;
-            const int minTick=modifiers_?0:std::min({-30,int(std::floor(current/10000.)),
+            const int maxTick=mod?scales[k].ticks():belt.limit;
+            const int minTick=mod?0:std::min({-30,int(std::floor(current/10000.)),
                 int(std::floor(targets_[k]/10000.))});
             auto tick=[&](int64_t v) {
-                if (!modifiers_) return std::clamp(int(std::round(v/10000.)),minTick,maxTick);
+                if (!mod) return std::clamp(int(std::round(v/10000.)),minTick,maxTick);
                 int lo=0,hi=maxTick;
                 while (lo<hi) {
                     int mid=(lo+hi)/2;
@@ -1453,7 +1483,7 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
                 }
                 return lo;
             };
-            const int64_t goal=modifiers_?wanted_[k]:targets_[k];
+            const int64_t goal=mod?wanted_[k]:targets_[k];
             auto fraction=[&](int n){return float(n-minTick)/(maxTick-minTick);};
             int t=tick(goal);
             auto pos=ImGui::GetCursorScreenPos();
@@ -1463,7 +1493,7 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
             ImU32 fill=IM_COL32(229,226,209,116);
             if (p.started && touched_[index]) {
                 const float delta=float(achieved-goal)*(index==11+exposure?-1:1);
-                const float range=std::max(std::abs(float(goal)),modifiers_?float(scales[k].step):10000.f);
+                const float range=std::max(std::abs(float(goal)),mod?float(scales[k].step):10000.f);
                 const float amount=std::clamp(.78f+delta*1.6f/range,0.f,1.f);
                 fill=ImGui::GetColorU32(ImLerp(ImVec4(.73f,.32f,.23f,.85f),ImVec4(.41f,.68f,.40f,.85f),amount));
             }
@@ -1499,26 +1529,27 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
             const float marker=pos.x+1+(w-2)*fraction(t);
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
                 touched_[index]=false;
-                if (modifiers_) wanted_[k]=0; else targets_[k]=0;
-                reset();
+                if (mod) wanted_[k]=0; else targets_[k]=0;
+                preview();
             }
             if (changed || (ImGui::IsItemActivated() && !touched_[index])) {
                 touched_[index]=true;
-                if (modifiers_) wanted_[k]=scales[k].value(t);
+                if (mod) wanted_[k]=scales[k].value(t);
                 else targets_[k]=t*10000;
-                reset();
+                preview();
             }
             if (touched_[index]) draw->AddLine({marker,pos.y},{marker,pos.y+h},ImGui::IsItemActive()?ink:amber,2);
-            const auto caption=touched_[index]?format(modifiers_?wanted_[k]:targets_[k]):
+            const auto caption=touched_[index]?format(mod?wanted_[k]:targets_[k]):
                 p.started && change ? "Change "+format(change) : "-";
             auto size=ImGui::CalcTextSize(caption.c_str());
             ImVec2 at{pos.x+(w-size.x)*.5f,pos.y+(h-size.y)*.5f};
             draw->AddText({at.x+1,at.y+1},rail,caption.c_str());
             draw->AddText(at,ink,caption.c_str());
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s: %s    Belt: %s    Plan: %s\nWheel to fine-tune. Right-click to clear.",
-                modifiers_?scales[k].name:names[k],caption.c_str(),format(current).c_str(),p.started?format(achieved).c_str():"-");
+                mod?scales[k].name:names[k],caption.c_str(),format(current).c_str(),p.started?format(achieved).c_str():"-");
             ImGui::PopID();
         }
+        if (combined_) { ImGui::PopStyleVar(2); ImGui::PopFont(); }
         if (ImGui::Button("Reset")) { targets_={}; wanted_={}; touched_={}; reset(); }
         ImGui::SameLine();
         ImGui::BeginDisabled(!p.problem.empty() || !p.capacity ||
@@ -1526,7 +1557,8 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
         if (ImGui::Button("Calculate")) {
             search_.cancel();
             showItem_=false;
-            p.begin(targets_,wanted_,touched_);
+            if (p.preview) p.preview=false;
+            else p.begin(targets_,wanted_,touched_);
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
@@ -1535,8 +1567,7 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
             targets_=belt.totals;
             wanted_=belt.mods;
             touched_.fill(true);
-            touched_[9]=targets_[9]!=0;
-            touched_[10]=targets_[10]!=0;
+            touched_[9]=touched_[10]=false;
             reset();
         }
         ImGui::EndDisabled();
@@ -1553,9 +1584,10 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
             }
             text(amber,data_->items.at(p.available[inspected_].section).name);
         }
+        if (combined_) return;
         if (ImGui::GetContentRegionAvail().y<16*s) {
             text(amber,"Defaults: Owned, all types on, no targets, Thorough (5 s)");
-            ImGui::TextWrapped("Drag or scroll to set targets. Right-click to clear. Press Calculate. Exposure is a maximum; other targets are minimums.");
+            ImGui::TextWrapped("Drag or scroll to set targets. Right-click to clear. Calculate uses the selected mode. Exposure is a maximum; others are minimums.");
             ImGui::TextWrapped("Change = Plan minus Belt. Green is better, red is worse.");
             ImGui::TextWrapped("Gold line: goal. Green meets it, red misses it. No goal: bright band shows the change from your belt (white line).");
             return;
@@ -1563,7 +1595,7 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
         ImGui::Spacing();
         text(amber,"Getting started");
         ImGui::TextWrapped("Defaults: Owned, all types enabled, no targets. Thorough spends up to 5 seconds refining a plan that misses a target.");
-        ImGui::TextWrapped("Drag or scroll to set a minimum (Exposure: maximum). Right-click to clear. Or use Match current belt, then Calculate.");
+        ImGui::TextWrapped("Drag or scroll to set targets (Exposure: maximum, others: minimum). Right-click to clear. Instant updates previews a belt. Calculate uses the selected mode.");
         ImGui::Spacing();
         text(amber,"Reading the results");
         ImGui::TextWrapped("Change = Plan (suggested) minus Belt (equipped). Green is better, red is worse. Lower Exposure is better.");
@@ -1595,13 +1627,16 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
                 if (ImGui::Button("Stop")) {
                     search_.cancel();
                     search_.state=Phase::Stopped;
+                    p.preview=false;
                     p.frontier.clear();
                     p.refining=false;
                 }
             } else {
+                // Reserve the same row height as the progress bar and Stop.
+                ImGui::AlignTextToFramePadding();
                 text(p.best.deficit ? amber : green,p.best.deficit ? "Targets not reached" : "Targets reached");
             }
-            const char* note=busy ? "Searching" : search_.state==Phase::Stopped ? "Stopped" :
+            const char* note=search_.state==Phase::Stopped ? "Stopped" : p.preview ? "Quick preview" : busy ? "Searching" :
                 search_.state==Phase::Failed ? "Solver unavailable" :
                 search_.state==Phase::Limited ? "Time limit" :
                 p.best.deficit && search_.state==Phase::Optimal ? "Minimum shortfall" :
@@ -1667,12 +1702,12 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
     }
     if (dirty_ && data_) {
         if (showArtifacts) {
-            const bool recalculate=plan_.started;
+            const bool recalculate=plan_.started, preview=plan_.preview;
             search_.cancel();
             plan_.reset(*data_,radius_,pool_,names_.excludedArtifacts);
             inspected_=-1;
             for (auto& t : targets_) t=std::min(t,data_->belt.limit*10000);
-            if (recalculate) plan_.begin(targets_,wanted_,touched_);
+            if (recalculate) plan_.begin(targets_,wanted_,touched_,preview);
         }
         view_ = filter(*data_,radius_,bag_,left_.filter,right_.filter);
         sort_rows(false);
@@ -1699,7 +1734,7 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
             plan_.advance(256);
         } while (plan_.running() && Clock::now()<until);
     }
-    if (showArtifacts && data_ && quality_) {
+    if (showArtifacts && data_ && quality_ && !plan_.preview) {
         search_.seconds=quality_==1 ? 5 : quality_==2 ? 30 : 0;
         search_.update(plan_,now);
     }

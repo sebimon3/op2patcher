@@ -26,6 +26,8 @@ private:
     std::set<std::string> expandedArtifacts_;
     char artSearch_[96]{};
     bool modifiers_ = false;
+    bool combined_ = false;
+    bool instant_ = true;
     bool showItem_ = false;
     Modifiers wanted_{};
     std::array<bool,20> touched_{};
