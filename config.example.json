@@ -2,6 +2,7 @@
   "gameExe": "",
   "workingDir": "",
   "overlayBinding": [],
+  "diagnostics": {"enabled": false, "exportBinding": []},
   "enabled": [],
   "crosshair": {
     "enabled": false,

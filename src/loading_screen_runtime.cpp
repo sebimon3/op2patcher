@@ -1,4 +1,5 @@
 #include "loading_screen.h"
+#include "diagnostics.h"
 #include "loading_draw.h"
 #include "notes_font.h"
 #include <atomic>
@@ -62,11 +63,15 @@ bool save(void* manager,const char* path) {
         explicit Scope(Redraw& f) { capture=&f; }
         ~Scope() { capture=nullptr; }
     } scope(frame);
+    diagnostics::Timer timer(diagnostics::RestoreSave);
     return load(manager,path);
 }
 
 void progress(Step step,const char* label) {
-    if (capture && screen) screen->log.begin(step,label);
+    if (capture && screen) {
+        diagnostics::mark(diagnostics::Loading, unsigned(step));
+        screen->log.begin(step,label);
+    }
 }
 template<Slot slot> void section(void* self,void* reader) {
     if constexpr (slot==Variables) progress(Step::Variables,"Restoring key-value pairs");

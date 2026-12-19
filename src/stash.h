@@ -4,6 +4,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -46,6 +47,8 @@ struct Belt {
     bool recipesKnown = false;
 };
 struct Snapshot {
+    bool unlocksKnown = false;
+    std::set<std::string> unlockedRoutes;
     std::string level;
     std::map<int,Point> positions; // zero = actor
     std::map<std::string,Item> items;
@@ -59,9 +62,11 @@ struct Snapshot {
     double distance(int id) const { return positions.at(0).distance(positions.at(id)); }
 };
 std::shared_ptr<const Snapshot> decode(const char* bytes, size_t length);
-void request(uint64_t now, bool artifacts = false);
+void request(uint64_t now, bool artifacts = false, bool recipes = false);
+bool want_recipes();
 bool want_artifacts();
 bool due(uint64_t now);
+bool item_matches(const char* query,const std::string& name,const std::string& section);
 void publish(const char* bytes, size_t length, uint64_t now);
 std::shared_ptr<const Snapshot> read(uint64_t now);
 

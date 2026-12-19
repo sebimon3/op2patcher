@@ -29,18 +29,22 @@ struct Section {
 } // namespace
 
 Session::Session(Session&& other) noexcept
-    : status_(std::exchange(other.status_, nullptr)), requests_(std::exchange(other.requests_, nullptr)) {}
+    : status_(std::exchange(other.status_, nullptr)), requests_(std::exchange(other.requests_, nullptr)),
+      recorder_(other.take_recorder()) {}
 
 Session& Session::operator=(Session&& other) noexcept {
     if (this != &other) {
         reset();
         status_ = std::exchange(other.status_, nullptr);
         requests_ = std::exchange(other.requests_, nullptr);
+        recorder_ = other.take_recorder();
     }
     return *this;
 }
 
-bool Session::map(HANDLE child, const Hotkey& hotkey, RemotePages& pages, std::string& error) {
+diagnostics::Ring* Session::take_recorder() noexcept { return std::exchange(recorder_, nullptr); }
+
+bool Session::map(HANDLE child, const Hotkey& hotkey, RemotePages& pages, std::string& error, bool record) {
     reset();
     pages = {};
     const auto kernel = GetModuleHandleW(L"KernelBase.dll");
@@ -73,6 +77,24 @@ bool Session::map(HANDLE child, const Hotkey& hotkey, RemotePages& pages, std::s
         error = "Cannot map overlay session sections in the game.";
         return false;
     }
+    if (record) {
+        Section section;
+        if (section.create(sizeof(diagnostics::Ring))) {
+            auto* ring = new (section.local) diagnostics::Ring{};
+            if (auto* remote = map(section.handle, child, nullptr, 0, 0, 0, PAGE_READWRITE, nullptr, 0)) {
+                pages.recorder = reinterpret_cast<uint64_t>(remote);
+                recorder_ = ring;
+                section.local = nullptr;
+            }
+        }
+        if (!recorder_) {
+            unmap(child, remoteRequests, 0);
+            unmap(child, remoteStatus, 0);
+            UnmapViewOfFile(readRequests);
+            error = "Cannot allocate the diagnostic recorder. Disable recording and retry.";
+            return false;
+        }
+    }
     pages.status = reinterpret_cast<uint64_t>(remoteStatus);
     pages.requests = reinterpret_cast<uint64_t>(remoteRequests);
     requests_ = readRequests;
@@ -82,6 +104,7 @@ bool Session::map(HANDLE child, const Hotkey& hotkey, RemotePages& pages, std::s
 }
 
 void Session::reset() noexcept {
+    if (recorder_) UnmapViewOfFile(take_recorder());
     // Let the game give input back immediately on graceful shutdown. A killed
     // launcher cannot zero the heartbeat, so the game expires its lease.
     if (status_) {

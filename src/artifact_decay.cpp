@@ -1,8 +1,10 @@
 #include "artifact_decay.h"
+#include "diagnostics.h"
 #include "artifact_decay_script.h"
 #include "settings_channel.h"
 #include "stash.h"
 #include "stash_script.h"
+#include "stash_index.h"
 #include "item_browser.h"
 #include "item_catalog.h"
 
@@ -190,6 +192,38 @@ void catalog_step(Lua* state,int top) {
     stash::browser::append(bytes,length);
 }
 
+void index_step(Lua* state,int top,uint64_t ticket,uint64_t now,
+                stash::index::Scan scan=stash::index::Scan::Popup) {
+    using stash::index::Scan;
+    static char keys[3];
+    auto& key=keys[int(scan)];
+    auto finish=[&](const char* bytes,size_t length) {
+        if (scan==Scan::Popup) stash::index::accept(ticket,bytes,length,now);
+        else stash::index::observe(scan,ticket,bytes,length,now);
+    };
+    auto fail=[&]{ finish(nullptr,0); };
+    lua.pushLight(state,&key);
+    lua.rawGet(state,registryIndex);
+    if (lua.type(state,-1)!=functionType) {
+        lua.setTop(state,top);
+        const auto& src=stash::index::script;
+        if (lua.loadBuffer(state,src,sizeof(src)-1,"=PDA Stash index")!=0) return fail();
+        lua.pushLight(state,&key);
+        if (lua.protectedCall(state,1,1,0)!=0 || lua.type(state,-1)!=functionType) return fail();
+    }
+    lua.pushValue(state,top-1);
+    lua.pushBytes(state,reinterpret_cast<const char*>(&ticket),sizeof(ticket));
+    lua.pushBoolean(state,scan!=Scan::Popup);
+    lua.pushBoolean(state,scan==Scan::Local);
+    lua.pushBoolean(state,scan==Scan::Local && !stash::index::include_nearby(ticket));
+    const auto filter=scan==Scan::Popup?std::string{}:stash::index::filter(scan,ticket);
+    lua.pushBytes(state,filter.data(),filter.size());
+    if (lua.protectedCall(state,6,1,0)!=0 || lua.type(state,-1)!=stringType) return fail();
+    size_t length=0;
+    auto bytes=lua.toString(state,-1,&length);
+    finish(bytes,length);
+}
+
 void snapshot_stashes(Lua* state, int top, uint64_t now) {
     lua.pushLight(state,&stashKey);
     lua.rawGet(state,registryIndex);
@@ -206,7 +240,8 @@ void snapshot_stashes(Lua* state, int top, uint64_t now) {
     if (!command.empty()) lua.pushBytes(state,command.data(),command.size());
     else lua.pushBoolean(state,0);
     lua.pushBoolean(state,stash::want_artifacts());
-    if (lua.protectedCall(state,3,1,0)!=0 || lua.type(state,-1)!=stringType) {
+    lua.pushBoolean(state,stash::want_recipes());
+    if (lua.protectedCall(state,4,1,0)!=0 || lua.type(state,-1)!=stringType) {
         stash::completed("",now);
         return stash::publish(nullptr,0,now);
     }
@@ -230,11 +265,16 @@ void observe(Lua* state, int arguments, int results) {
     const auto thread = GetCurrentThreadId();
     const bool wantStashes = stashEnabled && stash::due(now);
     const bool wantItems=stashEnabled && stash::browser::due();
-    if (!wantItems && !wantStashes && !enabled.load(std::memory_order_acquire)) return;
+    const auto indexTicket=stashEnabled ? stash::index::pending() : 0;
+    using stash::index::Scan;
+    const auto local=stashEnabled ? stash::index::due(Scan::Local,now) : 0;
+    const auto global=stashEnabled ? stash::index::due(Scan::Global,now) : 0;
+    const bool idle=!indexTicket && !local && !global && !wantItems && !wantStashes;
+    if (idle && !enabled.load(std::memory_order_acquire)) return;
     const bool wantBoundary = boundaryPolling.load(std::memory_order_acquire);
     const auto interval = wantBoundary ? boundaryInterval : sampleInterval;
     const bool pollDecay = enabled.load(std::memory_order_acquire) && !recent(now, lastPoll, interval - 1);
-    if ((actorThread && thread != actorThread) || (!wantItems && !wantStashes && !pollDecay)) return;
+    if ((actorThread && thread != actorThread) || (idle && !pollDecay)) return;
     const auto top = lua.getTop(state);
     // The other caller of the stock template passes an integer to
     // on_state_change. Only the local actor binder's script may publish.
@@ -246,12 +286,28 @@ void observe(Lua* state, int arguments, int results) {
     if (!actorScript) return;
     actorThread = thread;
     if (pollDecay) lastPoll = now;
+    for (auto scan:{Scan::Local,Scan::Global}) {
+        auto ticket=scan==Scan::Local?local:global;
+        if (!ticket) continue;
+        diagnostics::Timer timer(diagnostics::Inventory);
+        try { index_step(state,top,ticket,now,scan); }
+        catch (...) { stash::index::observe(scan,ticket,nullptr,0,now); }
+        lua.setTop(state,top);
+    }
+    if (indexTicket) {
+        diagnostics::Timer timer(diagnostics::Inventory);
+        try { index_step(state,top,indexTicket,now); }
+        catch (...) { stash::index::accept(indexTicket,nullptr,0,now); }
+        lua.setTop(state,top);
+    }
     if (wantItems) {
+        diagnostics::Timer timer(diagnostics::Catalog);
         try { catalog_step(state,top); }
         catch (...) { stash::browser::fail(); }
         lua.setTop(state,top);
     }
     if (wantStashes) {
+        diagnostics::Timer timer(diagnostics::Inventory);
         try { snapshot_stashes(state,top,now); }
         catch (...) { stash::publish(nullptr,0,now); }
         lua.setTop(state,top);

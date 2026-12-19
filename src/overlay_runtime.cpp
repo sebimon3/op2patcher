@@ -1,4 +1,6 @@
 #include "overlay_graphics.h"
+#include "rolling_load.h"
+#include "diagnostics.h"
 #include "artifact_decay_world_draw.h"
 #include "overlay_input.h"
 #include "overlay_protocol.h"
@@ -34,6 +36,7 @@ struct Pending {
 };
 
 struct Runtime {
+    uintptr_t rollingGame=0, rollingCore=0, rollingEngine=0;
     const Status* status = nullptr;
     Requests* requests = nullptr;
     Graphics graphics;
@@ -53,6 +56,9 @@ struct Runtime {
     uint64_t mouseOverflowAt = 0;
     std::array<uint64_t, 2> cleanPollAt{};
     bool disabled = false;
+    uint64_t lastFrameUs = 0, lastSampleUs = 0;
+    uint32_t lastInput = UINT32_MAX;
+    bool lastFocus = false, lastAlive = false;
 };
 
 Runtime runtime;
@@ -304,8 +310,16 @@ void draw_before_cursor(BYTE* widget) noexcept {
                     frame.width == runtime.frame.width && frame.height == runtime.frame.height) {
                     runtime.reader.cursor = pdaDraw;
                     if (runtime.reader.editing()) {
+                        runtime.graphics.pdaTabs=runtime.pdaTabs;
                         wikiDrawn = runtime.graphics.draw_notes(*device,frame,now,pdaDraw,*runtime.status,*runtime.requests,
                                                                runtime.reader.showingStashes,runtime.reader.showingArtifacts,runtime.reader.showingItems);
+                        if (wikiDrawn && runtime.graphics.stashes.jump_to_items() && (runtime.pdaTabs&PdaItems)) {
+                            if (runtime.reader.showingNotes) runtime.graphics.notebook.flush(runtime.requests->notebook);
+                            runtime.graphics.close();
+                            runtime.graphics.stashes.open_item();
+                            runtime.reader.close();
+                            runtime.reader.open(float(frame.width),float(frame.height),false,false,false,true);
+                        }
                     } else {
                         wiki::Offer offer{};
                         uint32_t ticket = 0;
@@ -320,6 +334,31 @@ void draw_before_cursor(BYTE* widget) noexcept {
     }
     // Never call game code while holding callbackLock.
     draw(widget);
+}
+
+// Called under the existing callback lock. Intervals include all CPU time
+// between EndScene callbacks (menus, loads, focus loss and waits included).
+void record_frame(diagnostics::Ring& ring, uint64_t tick, bool pda) noexcept {
+    const auto at = diagnostics::now();
+    if (runtime.lastFrameUs) ring.add(at, diagnostics::Frame, at - runtime.lastFrameUs);
+    runtime.lastFrameUs = at;
+    const bool sample = !runtime.lastSampleUs || at - runtime.lastSampleUs >= 1'000'000;
+    const bool focused = runtime.frameAt != 0;
+    const auto beat = runtime.status->heartbeat.load(std::memory_order_acquire);
+    const bool alive = fresh(tick, beat, hostTimeout);
+    const uint32_t state = uint32_t(runtime.input.phase()) | (runtime.reader.active ? 4u : 0u) |
+        (pda ? 8u : 0u) | (runtime.disabled ? 16u : 0u) |
+        (fresh(tick, runtime.cleanPollAt[0], inputTimeout) ? 32u : 0u) |
+        (fresh(tick, runtime.cleanPollAt[1], inputTimeout) ? 64u : 0u) |
+        (fresh(tick, runtime.mouseOverflowAt, inputTimeout) ? 128u : 0u);
+    if (sample || alive != runtime.lastAlive)
+        ring.add(at, diagnostics::Heartbeat, beat && beat <= tick ? tick - beat : UINT32_MAX);
+    if (sample || focused != runtime.lastFocus) ring.add(at, diagnostics::Focus, focused);
+    if (sample || state != runtime.lastInput) ring.add(at, diagnostics::Input, state);
+    if (sample) runtime.lastSampleUs = at;
+    runtime.lastFocus = focused;
+    runtime.lastInput = state;
+    runtime.lastAlive = alive;
 }
 
 HRESULT WINAPI end_scene(IDirect3DDevice9* device) noexcept {
@@ -352,12 +391,26 @@ HRESULT WINAPI end_scene(IDirect3DDevice9* device) noexcept {
                 }
                 const auto previousWindow = runtime.frame.window;
                 const auto hud = artifactdecay::make_hud(decay, runtime.decayOptions, now);
-                if (input_open() || pda.visible || hud || runtime.input.waiting_for_mouse(now) ||
+                auto& graphics=runtime.graphics;
+                if (graphics.stashes.observing && !runtime.pdaTabs) {
+                    View view{};
+                    uint32_t ticket=0;
+                    if (runtime.status->view.read(view,ticket))
+                        runtime.pdaTabs=view.runningPatches & (PdaNotes|PdaWiki|PdaStashes|PdaArtifacts|PdaItems);
+                }
+                if (input_open() || pda.visible || hud || now<graphics.completionUntil || runtime.input.waiting_for_mouse(now) ||
                     !fresh(now, runtime.lastInspect, 100)) {
                     runtime.lastInspect = now;
                     if (!runtime.graphics.inspect(*device, runtime.frame)) runtime.frame = {};
                 }
                 runtime.frameAt = same_focused_window() ? now : 0;
+                if (runtime.frameAt && graphics.stashes.observing) {
+                    graphics.stashes.connect((runtime.pdaTabs&PdaNotes)?&graphics.notebook:nullptr,
+                        runtime.status->notebook,runtime.requests->notebook,runtime.status->stashNames,
+                        runtime.requests->stashNames,(runtime.pdaTabs&PdaItems)!=0);
+                    const bool gameplay=!inPda && !pda.visible && !input_open();
+                    graphics.notify(graphics.stashes.update_goals(now,gameplay),now,gameplay);
+                }
                 if (!runtime.frameAt || (previousWindow && previousWindow != runtime.frame.window)) {
                     close_input();
                 } else if (runtime.reader.active) {
@@ -373,9 +426,14 @@ HRESULT WINAPI end_scene(IDirect3DDevice9* device) noexcept {
                     runtime.requests->panelFrame.store(now, std::memory_order_release);
                     if (!runtime.graphics.draw(*device, runtime.frame, now, *runtime.status, *runtime.requests, decay))
                         close_input();
+                    else if (runtime.graphics.picker.active) {
+                        runtime.graphics.picker.transfer(runtime.graphics.choice,runtime.status->saves,
+                                                         runtime.requests->saves,now);
+                        runtime.graphics.choice=-1;
+                    }
                 } else if (runtime.input.phase() == Phase::Closed && pda.visible) {
                     runtime.reader.cursor = pda;
-                } else if (runtime.input.phase() == Phase::Closed && hud) {
+                } else if (runtime.input.phase() == Phase::Closed && (hud || now<graphics.completionUntil)) {
                     runtime.graphics.draw_decay_hud(*device, runtime.frame, now, hud);
                 }
             } catch (...) {
@@ -384,8 +442,11 @@ HRESULT WINAPI end_scene(IDirect3DDevice9* device) noexcept {
                 close_input();
             }
         }
+        if (auto* ring = diagnostics::active.load()) record_frame(*ring, now, inPda);
     }
-    return device->EndScene();
+    const auto result = device->EndScene();
+    if (FAILED(result)) diagnostics::mark(diagnostics::EndSceneFailure, uint32_t(result));
+    return result;
 }
 
 HRESULT WINAPI reset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters) noexcept {
@@ -399,7 +460,9 @@ HRESULT WINAPI reset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters
         close_input();
         runtime.graphics.invalidate_before_reset(*device);
     }
+    diagnostics::mark(diagnostics::Reset);
     const HRESULT result = device->Reset(parameters);
+    diagnostics::mark(diagnostics::ResetResult, uint32_t(result));
     if (observe) {
         CallbackLock lock;
         runtime.graphics.reset_result(*device, result);
@@ -414,6 +477,29 @@ void feed_mouse(const Event& event) {
     else if (event.offset == DIMOFS_Z) runtime.graphics.wheel(static_cast<float>(signedData) / WHEEL_DELTA);
     else if (event.offset >= DIMOFS_BUTTON0 && event.offset <= DIMOFS_BUTTON7)
         runtime.graphics.button(event.offset - DIMOFS_BUTTON0, (event.data & overlay_input::kPressed) != 0);
+}
+
+// Same gameplay gates as Autowalk, sampled on the verified engine thread.
+bool rolling_context(rolling::Profile& profile) noexcept {
+    const auto game=runtime.rollingGame,core=runtime.rollingCore,exe=runtime.rollingEngine;
+    if (!game || !core || !exe) return false;
+    __try {
+        const auto ptr=[](uintptr_t address){return *reinterpret_cast<const uintptr_t*>(address);};
+        if (*reinterpret_cast<const int*>(core+0x82628) ||
+            *reinterpret_cast<const int*>(exe+0x14ad44)!=1 ||
+            *reinterpret_cast<const BYTE*>(game+0xd43a0f)) return false;
+        const auto level=ptr(exe+0x14b3b0),actor=ptr(game+0xd453c0),input=ptr(exe+0x14b388);
+        if (!level || !actor || !input || ptr(level+0x30)!=actor) return false;
+        const auto begin=ptr(input+0x468),end=ptr(input+0x470);
+        if (!begin || end<=begin || end-begin>1024 || ptr(end-8)!=level+0x10 ||
+            ptr(level+0x10)!=game+0xbd4f70) return false;
+        const auto hud=ptr(level+0x1f8);
+        if (!hud || ptr(hud)!=game+0xc51ad0) return false;
+        const auto ui=ptr(hud+0x18);
+        if (!ui || ptr(ui+0x18)!=ptr(ui+0x20)) return false;
+        memcpy(profile.name,reinterpret_cast<const void*>(core+0x82630+0x652),sizeof profile.name);
+        return profile.name[0] && memchr(profile.name,0,sizeof profile.name);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 // Read the live primary and secondary bindings on the engine input thread.
@@ -537,9 +623,13 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
     }
     const auto screenshots = (available || recoverEditor) && runtime.reader.active && source == Device::Keyboard && *count
         ? screenshot_keys(wikiGame) : overlay_input::ScreenshotKeys{};
+    rolling::Profile profile{};
+    const auto trigger=runtime.rollingGame && available && before==Phase::Closed && !openReader &&
+        *count && !cursor.visible && rolling_context(profile) ?
+        overlay_input::quickload_trigger(runtime.rollingGame) : overlay_input::ModalTrigger{};
     const auto filtered = runtime.input.process(source, original.data(), *count, available || recoverEditor, releaseReady,
                                                 routed.data(), routed.size(), now, mouseRecovering,
-                                                openReader, runtime.reader.active, runtime.reader.editing(), screenshots);
+                                                openReader, runtime.reader.active, runtime.reader.editing(), screenshots,trigger);
     if (filtered.overflow) {
         // Bounded input plus the statically sized output makes this impossible.
         runtime.disabled = true;
@@ -556,7 +646,12 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
     }
     const auto inputCount = discardMouse ? 0u : *count;
     *count = static_cast<DWORD>(runtime.pending[index].drain(events, capacity));
-    if (openReader && input_open()) {
+    if (filtered.openedPicker && input_open()) {
+        runtime.graphics.picker.open(runtime.requests->saves,profile);
+    } else if (runtime.graphics.picker.active && source==Device::Keyboard && input_open()) {
+        for (size_t i=0;i<inputCount;++i)
+            if (original[i].data & overlay_input::kPressed) runtime.graphics.picker.key(original[i].offset);
+    } else if (openReader && input_open()) {
         runtime.reader.open(float(runtime.frame.width), float(runtime.frame.height), cursor.over_notes(),cursor.over_stashes(),cursor.over_artifacts(),cursor.over_items());
     } else if (runtime.reader.active && input_open()) {
         for (size_t i = 0; i < inputCount; ++i) {
@@ -590,7 +685,7 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
             if (reader.editing()) {
                 if (source==Device::Mouse)
                     runtime.graphics.notes_mouse(cursor.x*runtime.frame.width/1024,cursor.y*runtime.frame.height/768,
-                                                 e.offset,static_cast<LONG>(e.data),reader.showingArtifacts || reader.showingItems);
+                                                 e.offset,static_cast<LONG>(e.data),true);
                 else runtime.graphics.notes_key(e.offset,down,runtime.keyboardLayout,now);
             } else if (!(source==Device::Mouse ? reader.mouse(e.offset,static_cast<LONG>(e.data))
                                                : reader.key(e.offset,down,runtime.keyboardLayout))) {
@@ -611,7 +706,29 @@ HRESULT buffer(Device source, IDirectInputDevice8W* device, DWORD size, DIDEVICE
 
 HRESULT WINAPI keyboard(IDirectInputDevice8W* device, DWORD size, DIDEVICEOBJECTDATA* events,
                         DWORD* count, DWORD flags) noexcept {
-    return buffer(Device::Keyboard, device, size, events, count, flags);
+    const auto hr=buffer(Device::Keyboard, device, size, events, count, flags);
+    if (hr!=DI_OK || !ready.load(std::memory_order_acquire) ||
+        GetCurrentThreadId()!=rolling::route.thread || flags || size!=sizeof(Event)) return hr;
+    rolling::Bytes bytes;
+    rolling::Profile profile{};
+    {
+        CallbackLock lock;
+        auto& picker=runtime.graphics.picker;
+        if (!picker.active || picker.queued.empty() || !input_open()) return hr;
+        if (!host_alive(GetTickCount64()) || !same_focused_window() ||
+            !rolling_context(profile) || !picker.same_profile(profile)) {
+            close_input();
+            return hr;
+        }
+        bytes.swap(picker.queued);
+    }
+    // The native command may invoke engine callbacks. Never hold the overlay
+    // lock across it, or dispatch from a renderer/launcher worker thread.
+    const bool dispatched=rolling::route.dispatch(std::move(bytes),profile.name);
+    CallbackLock lock;
+    if (dispatched) close_input();
+    else runtime.graphics.picker.failed();
+    return hr;
 }
 
 HRESULT WINAPI mouse(IDirectInputDevice8W* device, DWORD size, DIDEVICEOBJECTDATA* events,
@@ -671,7 +788,26 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const o
         }
     }
     const auto* status = reinterpret_cast<const overlay::Status*>(request->status);
-    if ((!overlay::valid_hotkey(status->hotkey) && !(request->wikiSlot && status->hotkey == overlay::Hotkey{})) ||
+    if (request->recorder && (request->recorder == request->requests ||
+        !valid_region(request->recorder, sizeof(diagnostics::Ring), MEM_MAPPED, PAGE_READWRITE)))
+        return 0;
+    if (request->rollingGame || request->rollingCore || request->rollingThread) {
+        const auto& slots=request->rollingSlots;
+        for (size_t i=0;i<slots.size();++i) {
+            const auto slot=slots[i];
+            if (!valid_region(slot,sizeof(uintptr_t),MEM_PRIVATE,PAGE_READWRITE) ||
+                std::find(slots.begin(),slots.begin()+i,slot)!=slots.begin()+i ||
+                std::find(request->slots.begin(),request->slots.end(),slot)!=request->slots.end() ||
+                slot==request->wikiSlot || slot==request->wikiCursorSlot ||
+                slot==request->decaySlot || slot==request->decayWorldSlot ||
+                InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot),nullptr,nullptr)) return 0;
+        }
+        if (!request->rollingGame || !request->rollingCore ||
+            request->rollingGame!=reinterpret_cast<uintptr_t>(GetModuleHandleW(L"xrGame.dll")) ||
+            request->rollingCore!=reinterpret_cast<uintptr_t>(GetModuleHandleW(L"xrCore.dll"))) return 0;
+    } else if (request->rollingSlots!=decltype(request->rollingSlots){}) return 0;
+    if ((!overlay::valid_hotkey(status->hotkey) &&
+         !((request->wikiSlot || request->recorder || request->rollingGame) && status->hotkey == overlay::Hotkey{})) ||
         initializing.test_and_set(std::memory_order_acq_rel)) return 0;
     HMODULE self = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -682,6 +818,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const o
         reinterpret_cast<void*>(&mouse), reinterpret_cast<void*>(&mouse)};
     static_assert(std::size(entries) == overlay::SlotCount);
     runtime.status = status;
+    runtime.rollingGame=request->rollingGame;
+    runtime.rollingEngine=request->engine;
+    runtime.rollingCore=request->rollingCore;
+    if (request->rollingGame && !rolling::initialize(*request)) return 0;
     runtime.requests = reinterpret_cast<overlay::Requests*>(request->requests);
     runtime.input = overlay_input::Gate(status->hotkey);
     if (request->wikiSlot) {
@@ -711,6 +851,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI InitializeOverlayPrototype(const o
         InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(request->decayWorldSlot),
                                           reinterpret_cast<void*>(&draw_before_sorted_hud), nullptr);
     }
+    diagnostics::active.store(reinterpret_cast<diagnostics::Ring*>(request->recorder), std::memory_order_release);
     ready.store(true, std::memory_order_release);
     return overlay::initialized;
 }

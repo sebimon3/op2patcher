@@ -497,15 +497,17 @@ namespace patcher {
         const bool thirdPersonCandidate = selected_type("third_person");
         const bool headBobCandidate = selected_type("zero_head_bob");
         const bool loadingCandidate = selected_type(loading::patchId);
-        const bool stashCandidate = selected_type("pda_stashes") || selected_type("pda_artifacts") || selected_type("pda_items");
-        const bool notesCandidate = selected_type("pda_notes") || stashCandidate;
+        const bool notesCandidate = selected_type("pda_notes") || selected_type("pda_stashes") ||
+                                    selected_type("pda_artifacts") || selected_type("pda_items");
+        const bool stashCandidate = notesCandidate; // Notes may have linked collection goals.
         const bool pdaCandidate = selected_type("pda_wiki") || notesCandidate;
+        const bool rollingCandidate = overlayOptions && overlayOptions->rolling;
         const bool loadingHooks = loadingCandidate || notesCandidate;
         const char* loadingLabel = loadingCandidate ? "Enhanced loading screen" : "PDA text font";
         if ((pdaCandidate && !overlayOptions) || (overlayOptions &&
             (!overlayOptions->session || !childProcess || !childPid ||
              (!overlay::valid_hotkey(overlayOptions->hotkey) &&
-              !(pdaCandidate && overlayOptions->hotkey == overlay::Hotkey{}))))) {
+              !((pdaCandidate || rollingCandidate || overlayOptions->record) && overlayOptions->hotkey == overlay::Hotkey{}))))) {
             fatalError = "Invalid overlay launch settings.";
             return false;
         }
@@ -566,13 +568,14 @@ namespace patcher {
         uint64_t liveAddress = 0, unarmedTextureSlot = 0;
         crosshair::LiveSession liveSession;
         const int requiredLoadPatchCount = keyboardCandidate + roundedCursor + reticleCandidate + thirdPersonCandidate +
-            headBobCandidate + sourceMovementCandidate + loadingCandidate + pdaCandidate;
+            headBobCandidate + sourceMovementCandidate + loadingCandidate + pdaCandidate + rollingCandidate;
         const int loadPatchCount = requiredLoadPatchCount + decayCandidate + quickCandidate;
         const std::string loadPatch = loadPatchCount > 1 ? "Game patches" :
             keyboardCandidate ? "Keyboard layout patch" : roundedCursor ? "Fix clipped cursor" : thirdPersonCandidate ? "Better third person" :
             headBobCandidate ? "Fix zero head bob" : sourceMovementCandidate ? "Source movement" :
             decayCandidate ? "Artifact decay" : quickCandidate ? "Quickload" :
-            loadingCandidate ? "Enhanced loading screen" : pdaCandidate ? "PDA tabs" : "Crosshair";
+            loadingCandidate ? "Enhanced loading screen" : pdaCandidate ? "PDA tabs" :
+            rollingCandidate ? "Quicksave slots" : "Crosshair";
         crosshairfallback::Payload reticlePayload;
         crosshairfallback::Payload overlayPayload;
         crosshairfallback::Payload thirdPersonPayload;
@@ -717,8 +720,9 @@ namespace patcher {
 
         if (overlayOptions) {
             overlay::RemotePages pages;
-            ok = overlaySession.map(pi.hProcess, overlayOptions->hotkey, pages, fatalError) &&
+            ok = overlaySession.map(pi.hProcess, overlayOptions->hotkey, pages, fatalError, overlayOptions->record) &&
                 overlay::install(pi.hProcess, engineFile.value, gameBase, overlayRequest.slots, fatalError);
+            overlayRequest.recorder = pages.recorder;
             overlayRequest.engine = gameBase;
             overlayRequest.status = pages.status;
             overlayRequest.requests = pages.requests;
@@ -861,6 +865,13 @@ namespace patcher {
                 const uint64_t spreadWord = liveAddress ? liveAddress + offsetof(crosshair::LiveState, spreadSpeedBits) : 0;
                 if (!crosshairarmed::install_spread(pi.hProcess, startupGameFile.value, xrBase,
                                                    spreadSpeed, spreadWord, error)) return false;
+                if (rollingCandidate) {
+                    overlayRequest.rollingGame=xrBase;
+                    overlayRequest.rollingThread=pi.dwThreadId;
+                    overlayRequest.engine=gameBase;
+                    if (!overlay::install_slots(pi.hProcess,startupGameFile.value,engineFile.value,overlayRequest,error))
+                        return false;
+                }
                 if (thirdPersonCandidate) {
                     thirdPersonRequest.game = xrBase;
                     thirdPersonRequest.engine = gameBase;
@@ -921,7 +932,7 @@ namespace patcher {
                                  quickLua, verificationError))
                     disableQuickload("unverified script runtime");
             }
-            if (quickCandidate || loadingHooks) {
+            if (quickCandidate || loadingHooks || rollingCandidate) {
                 constexpr char coreHash[] = "F2F92E1771960B2BAD083A0DF338CF2D5E6C45A68C25045A3BFF2879F6D071CC";
                 std::wstring path;
                 size_t size = 0;
@@ -933,6 +944,11 @@ namespace patcher {
                 const bool coreVerified = module_base_toolhelp(pi.dwProcessId, "xrCore.dll", quickRequest.core, size, path)
                     && verify_file(path, coreHash, quickCore, verificationError);
                 if (loadingHooks && coreVerified) loadingRequest.core = quickRequest.core;
+                if (rollingCandidate && coreVerified &&
+                    overlay::verify_slot_readers(pi.hProcess,quickCore.value,quickRequest.core)) {
+                    overlayRequest.rollingGame = reticleGameBase;
+                    overlayRequest.rollingCore = quickRequest.core;
+                }
                 if (quickCandidate && (!coreVerified || !SetFilePointerEx(quickCore.value, offset, nullptr, FILE_BEGIN) ||
                     !ReadFile(quickCore.value, disk, sizeof(disk), &read, nullptr) || read != sizeof(disk) ||
                     !ReadProcessMemory(pi.hProcess, reinterpret_cast<void*>(quickRequest.core + 0x23400),
@@ -941,7 +957,10 @@ namespace patcher {
                     disableQuickload("could not verify the loaded xrCore normal decoder");
             }
             const char* failedPayload = nullptr;
-            if (loadingHooks && !loadingRequest.core) {
+            if (rollingCandidate && !overlayRequest.rollingCore) {
+                fatalError = "cannot verify xrCore.dll";
+                failedPayload = "Quicksave slots";
+            } else if (loadingHooks && !loadingRequest.core) {
                 fatalError = "cannot verify xrCore.dll";
                 failedPayload = loadingLabel;
             } else if (thirdPersonCandidate && !thirdPersonPayload.start_third_person(pi.hProcess, thirdPersonRequest, fatalError))

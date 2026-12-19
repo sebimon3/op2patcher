@@ -90,7 +90,8 @@ bool Graphics::draw(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
     }
     io.AddMousePosEvent(x_, y_);
     ImGui::NewFrame();
-    const bool stayOpen = !panel_.draw(status, requests, decay);
+    const bool stayOpen = picker.active ? picker.draw(device,status.saves,choice)
+                                        : !panel_.draw(status, requests, decay);
     ImGui::Render();
     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
     if (!stayOpen) close();
@@ -136,9 +137,33 @@ bool Graphics::draw_notes(IDirect3DDevice9& device, const Frame& frame, uint64_t
     io.MouseDrawCursor = false;
     io.AddMousePosEvent(cursor.x*frame.width/1024, cursor.y*frame.height/768);
     ImGui::NewFrame();
-    stashes.icons.upload(device,showStashes || artifacts || items);
+    stashes.icons.upload(device,stashes.observing);
+    stashes.connect((pdaTabs&PdaNotes)?&notebook:nullptr,status.notebook,requests.notebook,
+                    status.stashNames,requests.stashNames,(pdaTabs&PdaItems)!=0);
+    const notes::EmbedCallbacks embeds{
+        [&](const std::string& id,const std::string&,ImVec2 pos,float size) {
+            if (!stashes.observing) return;
+            stash::browser::request(true);
+            auto catalog=stash::browser::catalog();
+            if (!catalog || !catalog->ids.count(id) || !stashes.icons.texture()) return;
+            const auto& item=catalog->rows[catalog->ids.at(id)].item;
+            if (!item.width || !item.height) return;
+            const auto scale=size/std::max(item.width,item.height);
+            const float dx=(size-scale*item.width)*.5f,dy=(size-scale*item.height)*.5f;
+            ImGui::GetWindowDrawList()->AddImage(reinterpret_cast<ImTextureID>(stashes.icons.texture()),
+                {pos.x+dx,pos.y+dy},{pos.x+size-dx,pos.y+size-dy},
+                {(item.x*50+2)/8192.f,(item.y*50+2)/4096.f},
+                {((item.x+item.width)*50-2)/8192.f,((item.y+item.height)*50-2)/4096.f});
+        },
+        [&](const std::string& id,const std::string& name){stashes.context(id,name);}
+    };
     const bool keep = (showStashes || artifacts || items) ? stashes.draw(now,notebook.face,notebook.heading,status.stashNames,requests.stashNames,artifacts,items)
-                                  : notebook.draw(status.notebook, requests.notebook,stashes.icons);
+                                  : notebook.draw(status.notebook, requests.notebook,stashes.icons,embeds);
+    if (!showStashes && !artifacts && !items) {
+        ImGui::PushFont(notebook.face,std::max(9.f,std::round(std::min(frame.height/55.f,frame.width/105.f))));
+        stashes.menu(true);
+        ImGui::PopFont();
+    }
     ImGui::Render();
     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
     return keep;
@@ -183,13 +208,16 @@ void Graphics::notes_mouse(float x, float y, unsigned offset, LONG data, bool fo
     if (offset==8 && !stashes.wheel(data)) io.AddMouseWheelEvent(0,float(data)/WHEEL_DELTA);
     if (offset==12) io.AddMouseButtonEvent(0,(data & 128)!=0);
     if (forwardRight && offset==13) io.AddMouseButtonEvent(ImGuiMouseButton_Right,(data & 128)!=0);
+    if (offset==14) io.AddMouseButtonEvent(ImGuiMouseButton_Middle,(data & 128)!=0);
 }
 
 void Graphics::draw_decay_hud(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
                               const artifactdecay::Hud& hud) {
-    if (!hud) return;
+    const bool notify=now<completionUntil && !completion.empty();
+    if (!hud && !notify) return;
     if (!init(device)) return;
     ContextScope scope(context_);
+    if (notify) notebook.prepare(now);
     prepare_frame(frame);
     ImGui::GetIO().MouseDrawCursor = false;
     ImGui::NewFrame();
@@ -226,6 +254,16 @@ void Graphics::draw_decay_hud(IDirect3DDevice9& device, const Frame& frame, uint
         draw->AddText({left, top + paddingY}, row.highlight ? accent : ImGui::GetColorU32(ImGuiCol_Text), row.text);
         top = bottom + 4.0f;
     }
+    if (notify) {
+        ImGui::PushFont(notebook.face,std::max(14.f,frame.height/54.f));
+        const float width=frame.width*.55f;
+        const auto size=ImGui::CalcTextSize(completion.c_str(),nullptr,false,width);
+        const float left=(frame.width-size.x)*.5f;
+        draw->AddRectFilled({left-14,top},{left+size.x+14,top+size.y+16},IM_COL32(23,23,24,235),5);
+        draw->AddText(ImGui::GetFont(),ImGui::GetFontSize(),{left,top+8},IM_COL32(183,218,139,255),
+                      completion.c_str(),nullptr,width);
+        ImGui::PopFont();
+    }
     ImGui::Render();
     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
 }
@@ -251,6 +289,8 @@ void Graphics::wheel(float delta) {
 }
 
 void Graphics::close() {
+    picker.close();
+    choice=-1;
     panel_.close();
     // Wiki also uploads the shared DEFAULT-pool PDA skin, but never
     // enters the editor cleanup below. Release it before D3D9 Reset.

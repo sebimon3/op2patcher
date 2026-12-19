@@ -233,6 +233,13 @@ void Panel::draw_others(bool busy, const artifactdecay::Sample& decay) {
     using artifactdecay::Region;
     using artifactdecay::State;
 
+    if (latest_.flags & Recording) {
+        ImGui::SeparatorText("Diagnostics");
+        text_wrapped(latest_.flags & ExportingReport ? "Recording. Exporting report..." :
+                     latest_.flags & ReportSaved ? "Recording. Last report saved." :
+                     latest_.flags & ReportFailed ? "Recording. Last export failed." :
+                     "Recording up to 60 seconds in memory. Export from the launcher or use your report shortcut.");
+    }
     ImGui::SeparatorText("Interface");
     draw_startup_checkbox(busy, RoundedCursor, "Fix clipped cursor");
     draw_startup_checkbox(busy, LoadingScreen, "Enhanced loading screen");

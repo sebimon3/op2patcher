@@ -41,7 +41,7 @@ set_target_properties(op2_armed_reticle PROPERTIES OUTPUT_NAME op2launcher)
 target_include_directories(op2_armed_reticle PRIVATE ${imgui})
 target_link_libraries(op2_armed_reticle PRIVATE user32 imm32 bcrypt psapi)
 include(scripts/highs.cmake)
-target_sources(op2_armed_reticle PRIVATE src/artifact_search.cpp)
+target_sources(op2_armed_reticle PRIVATE src/artifact_search.cpp src/recipe_planner.cpp)
 target_link_libraries(op2_armed_reticle PRIVATE op2_highs)
 option(OP2_SOURCE_HOP_DIAGNOSTICS "Record private Source hop handoff telemetry" OFF)
 if(OP2_SOURCE_HOP_DIAGNOSTICS)
@@ -57,8 +57,9 @@ add_dependencies(generate_launcher_payload_hash op2_armed_reticle)
 
 add_executable(op2_launcher WIN32
     src/launcher.rc
-    src/notes_store.cpp
-    src/main.cpp src/wiki_host.cpp src/game_paths.cpp src/patcher.cpp src/wide_fov_patch.cpp src/third_person_live_session.cpp
+    src/notes_store.cpp src/diagnostic_recorder.cpp
+    src/main.cpp src/wiki_host.cpp src/game_paths.cpp src/save_state.cpp src/save_browser.cpp src/save_history.cpp
+    src/patcher.cpp src/wide_fov_patch.cpp src/third_person_live_session.cpp
     src/keyboard_layout_patch.cpp src/startup_debugger.cpp src/fov_controller.cpp src/fov_settings.cpp
     src/autowalk.cpp src/autowalk_state.cpp ${ui_common}
     src/crosshair_config.cpp src/crosshair_resize_patch.cpp src/crosshair_fallback_loader.cpp

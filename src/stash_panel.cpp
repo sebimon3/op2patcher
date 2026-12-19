@@ -1,4 +1,7 @@
 #include "stash_panel.h"
+#include "notes_panel.h"
+#include "shopping.h"
+#include "stash_index.h"
 #include "imgui_internal.h"
 #include <cmath>
 #include <chrono>
@@ -51,6 +54,13 @@ float thumbnail(const Icons& icons, const Item& item, ImVec2 p, float start, flo
         {((item.x+item.width)*50-2)/8192.f,((item.y+item.height)*50-2)/4096.f});
     return start+1.95f*s;
 }
+void inline_icon(const Icons& icons,const Item& item) {
+    const auto s=ImGui::GetFontSize();
+    if (thumbnail(icons,item,ImGui::GetCursorScreenPos(),0,s,1.15f*s)) {
+        ImGui::Dummy({1.7f*s,1.15f*s});
+        ImGui::SameLine(0,.25f*s);
+    }
+}
 void cell(ImVec2 pos, float l, float r, ImU32 col, const std::string& label, bool right = false) {
     auto* d = ImGui::GetWindowDrawList();
     d->PushClipRect({pos.x+l,pos.y},{pos.x+r,pos.y+ImGui::GetFontSize()*1.25f},true);
@@ -60,6 +70,16 @@ void cell(ImVec2 pos, float l, float r, ImU32 col, const std::string& label, boo
 } // namespace
 
 void Panel::close() {
+    menuPending_=jump_=false;
+    inspect_.clear();
+    notice_.clear();
+    if (indexVisible_ || openIndex_) index::cancel();
+    indexVisible_=openIndex_=false;
+    indexMatches_.clear();
+    openTrackedPlan_=false;
+    locks_.clear();
+    avoid_.clear();
+    openList_=listVisible_=false;
     browser_.close();
     search_.cancel();
     showItem_=false;
@@ -184,6 +204,7 @@ void Panel::alt(bool down) {
 }
 
 bool Panel::wheel(long delta) {
+    if (indexVisible_ || openIndex_) return false;
     if (alt_ && !drag_.limit && data_ && !hovered_.section.empty()) {
         if (dirty_ || ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput) return true;
         auto& d = dial_;
@@ -248,6 +269,7 @@ void Panel::finish_dial(uint64_t now) {
         return;
     }
     ImGui::BeginTooltip();
+    inline_icon(icons,data_->items.at(key));
     text(amber,data_->items.at(key).name+(d.row.condition<0 ? "" : "   "+number(d.row.condition)+"%"));
     if (!d.bag) text(muted,"Select a rucksack first");
     else {
@@ -508,6 +530,7 @@ void Panel::inventory(bool stored, float s, ImFont* heading) {
             const float edge = edit ? width*.90f : width;
             const auto end = ImVec2(p.x+edge,p.y+h);
             ImGui::InvisibleButton("row",{edge,h});
+            right_click(g.section,item.name);
             const bool over = ImGui::IsItemHovered();
             if (over) hovered_ = key;
             const bool toggle = multiple && !child && ImGui::GetIO().MousePos.x<p.x+1.5f*s;
@@ -639,6 +662,7 @@ void Panel::preview(float s) {
         else text(muted,"Ctrl: toggle   /   Shift: range   /   Esc: clear");
         ImGui::BeginChild("selected rows");
         for (auto& row : marked_) {
+            inline_icon(icons,data_->items.at(row.section));
             std::string name = data_->items.at(row.section).name;
             if (row.condition>=0) name += "   "+number(row.condition)+"%";
             if (!row.take) {
@@ -653,6 +677,7 @@ void Panel::preview(float s) {
     }
     if (drag_.moving) {
         const auto& sel = selected_;
+        inline_icon(icons,data_->items.at(sel.section));
         text(amber,data_->items.at(sel.section).name);
         text(ink,(sel.take ? (drag_.target>0 ? "Move " : "Take ") : "Store ")+number(drag_.count)+" of "+number(drag_.limit)+"   /   "+weight());
         text(drag_.target==-1 ? muted : green,destination());
@@ -680,6 +705,7 @@ void Panel::preview(float s) {
             total += plan.total;
             auto part = moves(g,plan,false,-1);
             order.insert(order.end(),part.begin(),part.end());
+            inline_icon(icons,data_->items.at(g.section));
             text(plan.total ? ink : amber,(plan.total ? number(plan.total)+" to "+code(view_,plan.steps.front().first)
                                                        : "Choose bag")+"   "+data_->items.at(g.section).name);
         }
@@ -707,6 +733,7 @@ void Panel::preview(float s) {
         if (sel.source<0 || (lot.bag==sel.source && lot.condition==sel.condition)) available += lot.count;
     for (auto& r : data_->rows) if (!r.bag && r.section==sel.section) have += r.count;
     if (!available) { selected_ = {}; return; }
+    inline_icon(icons,item);
     text(amber,item.name);
     text(muted,number(available)+" available    /    "+number(have)+" on you");
     if (item.unit>1) text(muted,"Buttons count boxes of "+number(item.unit)+". Enter units.");
@@ -754,7 +781,8 @@ void Panel::draw_history(float s, ImFont* heading) {
     const auto& io = ImGui::GetIO();
     const bool shortcut = io.KeyCtrl && !io.KeyAlt && !io.KeyShift && !io.KeySuper &&
         !io.WantTextInput && !ImGui::IsAnyItemActive() && ImGui::IsKeyPressed(ImGuiKey_Z,false);
-    const bool enabled = !entries.empty() && !dirty_ && !drag_.limit && !review_;
+    const bool enabled = !entries.empty() && !dirty_ && !drag_.limit && !review_ &&
+                         !indexVisible_ && !openIndex_ && !listVisible_ && !openList_;
     ImGui::BeginDisabled(!enabled);
     const bool clicked = ImGui::Button("Undo last   /   Ctrl+Z",{-1,0});
     ImGui::EndDisabled();
@@ -794,13 +822,17 @@ void Panel::draw_history(float s, ImFont* heading) {
         ImGui::Dummy({w,s*1.06f});
         if (!ImGui::IsItemVisible()) continue;
         cell(p,0,w*.26f,green,route);
-        cell(p,w*.26f,w*.82f,ink,entry->order.size()==1 ? item(first) :
+        const auto icon=data_->items.find(first.section);
+        const float left=icon==data_->items.end()?w*.26f:thumbnail(icons,icon->second,p,w*.26f,s,1.06f*s);
+        cell(p,left,w*.82f,ink,entry->order.size()==1 ? item(first) :
              number(int(entry->order.size()))+" lots   /   "+entry->names.at(first.section)+" ...");
         cell(p,w*.82f,w,amber,"x"+number(count),true);
         if (ImGui::IsItemHovered()) {
             ImGui::BeginTooltip();
-            for (auto& m : entry->order)
+            for (auto& m : entry->order) {
+                if (data_->items.count(m.section)) inline_icon(icons,data_->items.at(m.section));
                 text(ink,routeText(m)+"    "+item(m)+"    x"+number(m.count));
+            }
             ImGui::EndTooltip();
         }
     }
@@ -816,6 +848,501 @@ bool Panel::save_settings(notes::StashNames next, notes::Changes& changes) {
     changes.flush.store(ticket_);
     dirty_ = true;
     return true;
+}
+
+void Panel::track(const std::map<std::string,int>& goals,notes::Changes& changes) {
+    auto next=names_;
+    for (auto& [id,count]:goals) next.tracked[id]=std::max(next.tracked[id],count);
+    if (next.tracked!=names_.tracked) save_settings(std::move(next),changes);
+    outstanding_=false;
+    listQuery_[0]=0;
+    openList_=true;
+}
+
+void Panel::connect(notes::Panel* book,const notes::Status& status,notes::Changes& notes,
+                    const notes::Status& prefs,notes::Changes& settings,bool items) {
+    notebook_=book;
+    noteStatus_=&status;
+    noteChanges_=&notes;
+    canBrowse_=items;
+    if (!loaded_ && prefs.result.load()==notes::Result::Ready) {
+        std::string bytes;
+        uint32_t ticket=0;
+        loaded_=prefs.initial.read(bytes,ticket) && names_.load(bytes);
+        if (loaded_) dirty_=true;
+    }
+    settings_=loaded_ && prefs.result.load()==notes::Result::Ready ? &settings : nullptr;
+}
+
+void Panel::context(const std::string& id,const std::string& name) {
+    if (drag_.limit || !dial_.row.section.empty() || reorder_ || id.empty()) return;
+    menuId_=id;
+    menuName_=name;
+    menuPending_=true;
+}
+
+void Panel::right_click(const std::string& id,const std::string& name) {
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) context(id,name);
+}
+
+// Draw after the list, outside its clipper and ID stack. A refresh or a
+// scroll must never retarget an open menu to another row.
+void Panel::menu(bool fromNotes) {
+    constexpr auto popup="##itemActions";
+    if (menuPending_) {
+        ImGui::OpenPopup(popup);
+        menuPending_=false;
+    }
+    auto notify=[&](std::string message) {
+        notice_=std::move(message);
+        noticeUntil_=ImGui::GetTime()+2.5;
+    };
+    if (ImGui::BeginPopup(popup)) {
+        const auto s=ImGui::GetFontSize();
+        const auto catalog=browser::catalog();
+        if (catalog && catalog->ids.count(menuId_)) inline_icon(icons,catalog->rows[catalog->ids.at(menuId_)].item);
+        else if (data_ && data_->items.count(menuId_)) inline_icon(icons,data_->items.at(menuId_));
+        ImGui::PushTextWrapPos(22*s);
+        text(amber,menuName_);
+        ImGui::PopTextWrapPos();
+        ImGui::Separator();
+        if (canBrowse_ && ImGui::MenuItem("View in Item viewer")) jump_=true;
+        if (canBrowse_ && settings_) {
+            const bool fav=names_.favoriteItems.count(menuId_)!=0;
+            if (ImGui::MenuItem(fav?"Remove from favorites":"Add to favorites")) {
+                auto next=names_;
+                if (fav) next.favoriteItems.erase(menuId_);
+                else next.favoriteItems.insert(menuId_);
+                if (save_settings(std::move(next),*settings_)) {
+                    browser_.dirty=true;
+                    notify(fav?"Removed from favorites":"Added to favorites");
+                } else notify("Could not save favorites");
+            }
+        }
+        if (settings_ && observing) {
+            const bool tracked=names_.tracked.count(menuId_)!=0;
+            if (ImGui::MenuItem(tracked?"Increase shopping goal by 1":"Add to shopping list")) {
+                auto next=names_;
+                auto& n=next.tracked[menuId_];
+                if (n>=1000000) notify("Shopping goal is at its limit");
+                else {
+                    const auto message="Shopping goal: "+number(++n);
+                    notify(save_settings(std::move(next),*settings_)?message:"Could not save shopping goal");
+                }
+            }
+        }
+        if (!fromNotes && notebook_ && ImGui::BeginMenu("Add to notes")) {
+            notebook_->ensure_loaded(*noteStatus_);
+            const auto titles=notebook_->note_titles();
+            if (titles.empty()) ImGui::TextDisabled("No notes available");
+            for (const auto& note:titles) {
+                ImGui::PushID(note.id);
+                const auto label=note.title.empty()?std::string("Untitled"):note.title;
+                const auto pos=ImGui::GetCursorScreenPos();
+                if (ImGui::Selectable("##note",false,0,{20*s,s}))
+                    notify(notebook_->append_embed(note.id,menuId_,menuName_,*noteChanges_)?
+                           "Item added to note":"Could not add item to note");
+                cell(pos,0,20*s,ink,label);
+                ImGui::PopID();
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Copy item name")) ImGui::SetClipboardText(menuName_.c_str());
+        ImGui::EndPopup();
+    }
+    if (!notice_.empty() && ImGui::GetTime()<noticeUntil_) {
+        auto display=ImGui::GetIO().DisplaySize;
+        auto p=ImVec2(display.x*.5f,display.y*.83f);
+        auto size=ImGui::CalcTextSize(notice_.c_str());
+        p.x-=size.x*.5f;
+        auto d=ImGui::GetForegroundDrawList();
+        d->AddRectFilled({p.x-10,p.y-6},{p.x+size.x+10,p.y+size.y+6},rail,4);
+        d->AddText(p,green,notice_.c_str());
+    }
+}
+
+void Panel::show_index(const std::string& section) {
+    openIndex_=true;
+    exactItem_=section;
+    indexLevel_.clear();
+    indexQuery_[0]=0;
+    indexBag_=0;
+}
+
+void Panel::draw_index(float s,ImFont* heading,uint64_t now) {
+    constexpr auto popup="Global stashes###globalStashes";
+    if (openIndex_) {
+        ImGui::OpenPopup(popup);
+        openIndex_=false;
+        index::start();
+    }
+    if (!ImGui::IsPopupOpen(popup)) {
+        if (indexVisible_) index::cancel();
+        indexVisible_=false;
+        return;
+    }
+    const auto display=ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowSize({std::min(display.x*.91f,74*s),display.y*.71f});
+    ImGui::SetNextWindowPos({display.x*.5f,display.y*.52f},ImGuiCond_Always,{.5f,.5f});
+    if (!ImGui::BeginPopupModal(popup,nullptr,plain)) return;
+    indexVisible_=true;
+    auto state=index::read();
+    title(heading,s,"Global stashes");
+    ImGui::SameLine(15*s);
+    ImGui::SetNextItemWidth(21*s);
+    bool changed=ImGui::InputTextWithHint("##globalFind","Item, ID, bag or level",indexQuery_,sizeof indexQuery_);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Clear")) {
+        indexQuery_[0]=0;
+        exactItem_.clear();
+        indexLevel_.clear();
+        changed=true;
+    }
+    const auto width=ImGui::GetWindowWidth();
+    ImGui::SameLine(width-17*s);
+    if (ImGui::Button("Refresh",{8*s,0})) {
+        index::start();
+        state=index::read();
+        indexLevel_.clear();
+        indexBag_=0;
+    }
+    ImGui::SameLine(width-8*s);
+    if (ImGui::Button("Close",{7*s,0}) || ImGui::IsKeyPressed(ImGuiKey_F24,false)) {
+        index::cancel();
+        indexVisible_=false;
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    text(muted,"Read only   /   Loaded game, all levels   /   No transfers   /   Refresh to check for changes");
+    if (!state.result) {
+        indexMatches_.clear();
+        indexTotal_=0;
+        if (!observing || state.percent<0) text(amber,"Could not verify the storage records. Try Refresh.");
+        else ImGui::ProgressBar(state.percent*.01f,{-1,1.3f*s},"Scanning rucksacks...");
+        ImGui::EndPopup();
+        return;
+    }
+    const auto& world=*state.result;
+    browser::request(observing);
+    auto catalog=browser::catalog();
+    auto labelFor=[&](int id) {
+        auto it=names_.labels.find(world.bags.at(id).identity);
+        return it==names_.labels.end() ? "Bag #"+number(id) : it->second;
+    };
+    ImGui::SetNextItemWidth(15*s);
+    const char* levelName="All levels";
+    for (const auto& [id,bag]:world.bags)
+        if (indexLevel_==bag.level) { levelName=bag.caption.c_str(); break; }
+    if (ImGui::BeginCombo("##places",levelName)) {
+        auto choose=[&](const std::string& level,const std::string& caption) {
+            ImGui::PushID(level.c_str());
+            if (ImGui::Selectable(caption.c_str(),level==indexLevel_)) {
+                indexLevel_=level;
+                changed=true;
+            }
+            if (!level.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s",level.c_str());
+            ImGui::PopID();
+        };
+        choose("","All levels");
+        std::set<std::string> seen;
+        for (auto& [id,bag]:world.bags) if (seen.insert(bag.level).second) choose(bag.level,bag.caption);
+        ImGui::EndCombo();
+    }
+    if (!exactItem_.empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("All items")) { exactItem_.clear(); changed=true; }
+        ImGui::SameLine();
+        auto it=std::find_if(world.rows.begin(),world.rows.end(),[&](const auto& r){return r.section==exactItem_;});
+        text(amber,it==world.rows.end()?exactItem_:it->name);
+    }
+    if (changed || state.ticket!=filteredTicket_) {
+        filteredTicket_=state.ticket;
+        changed=true;
+        indexMatches_.clear();
+        indexTotal_=0;
+        for (int i=0;i<int(world.rows.size());++i) {
+            const auto& r=world.rows[i];
+            const auto& bag=world.bags.at(r.bag);
+            if ((!exactItem_.empty() && exactItem_!=r.section) ||
+                (!indexLevel_.empty() && indexLevel_!=bag.level)) continue;
+            if (*indexQuery_ && !item_matches(indexQuery_,r.name+" "+bag.caption+" "+labelFor(r.bag),
+                                              r.section+" "+bag.level+" "+number(r.bag))) continue;
+            indexMatches_.push_back(i);
+            indexTotal_+=r.count;
+        }
+        indexBag_=indexMatches_.empty()?0:world.rows[indexMatches_.front()].bag;
+    }
+    text(world.skipped?amber:green,"Bags: "+number(int(world.bags.size()))+"   /   Matches: "+number(int(indexMatches_.size()))+
+         "   /   Units: "+number(indexTotal_)+"   /   "+number(int(now>=state.finished?(now-state.finished)/1000:0))+
+         " s ago"+(world.skipped?"   /   "+number(world.skipped)+" unavailable":""));
+    ImGui::Separator();
+    auto columns=[&](ImVec2 p,float w,const std::string& item,const std::string& level,
+                     const std::string& bag,const std::string& distance,const std::string& count,bool header) {
+        cell(p,2.4f*s,w*.38f-s,header?amber:ink,item);
+        cell(p,w*.38f,w*.56f-s,header?amber:muted,level);
+        cell(p,w*.56f,w*.79f-s,header?amber:ink,bag);
+        cell(p,w*.79f,w*.89f,header?amber:muted,distance,true);
+        cell(p,w*.89f,w-.4f*s,header?amber:green,count,true);
+    };
+    columns(ImGui::GetCursorScreenPos(),ImGui::GetContentRegionAvail().x-.56f*s,
+            "Item","Level","Rucksack","Distance","Units",true);
+    ImGui::Dummy({0,s});
+    ImGui::BeginChild("indexRows",{0,-2.3f*s});
+    if (changed) ImGui::SetScrollY(0);
+    if (indexMatches_.empty()) text(muted,"No stored items match.");
+    ImGuiListClipper clip;
+    clip.Begin(int(indexMatches_.size()));
+    while (clip.Step()) for (int j=clip.DisplayStart;j<clip.DisplayEnd;++j) {
+        const auto& r=world.rows[indexMatches_[j]];
+        const auto& bag=world.bags.at(r.bag);
+        const auto pos=ImGui::GetCursorScreenPos();
+        const float w=ImGui::GetContentRegionAvail().x;
+        const auto name=labelFor(r.bag);
+        ImGui::PushID(j);
+        if (j%2) ImGui::GetWindowDrawList()->AddRectFilled(pos,{pos.x+w,pos.y+1.65f*s},IM_COL32(90,100,92,32));
+        if (ImGui::Selectable("##location",indexBag_==r.bag,ImGuiSelectableFlags_NoAutoClosePopups,{w,1.65f*s})) indexBag_=r.bag;
+        right_click(r.section,r.name);
+        const Item* item=nullptr;
+        if (catalog && catalog->ids.count(r.section)) item=&catalog->rows[catalog->ids.at(r.section)].item;
+        else if (data_ && data_->items.count(r.section)) item=&data_->items.at(r.section);
+        if (item) thumbnail(icons,*item,pos,.2f*s,s,1.65f*s);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s\n%s\n%s  /  %s  (#%d)",r.name.c_str(),r.section.c_str(),bag.caption.c_str(),name.c_str(),r.bag);
+        columns({pos.x,pos.y+.28f*s},w,r.name,bag.caption,name,world.here==bag.level ?
+                number(int(std::round(bag.position.distance(world.actor))))+" m":"-",number(r.count),false);
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    menu();
+    if (indexBag_) {
+        const auto& b=world.bags.at(indexBag_);
+        const auto& p=b.position;
+        ImGui::Text("Bag #%d   /   %s   /   X %.1f   Y %.1f   Z %.1f",indexBag_,b.caption.c_str(),p.x*.01,p.y*.01,p.z*.01);
+    }
+    ImGui::EndPopup();
+}
+
+std::string Panel::update_goals(uint64_t now,bool gameplay) {
+    if (!observing || !settings_ || now-checkedAt_<200) return {};
+    checkedAt_=now;
+    using namespace notes;
+    bool local=false, global=false;
+    const bool book=notebook_ && noteStatus_->result.load()==Result::Ready && notebook_->ensure_loaded(*noteStatus_);
+    std::set<std::string> ids;
+    if (book) std::tie(local,global)=notebook_->demand(names_,ids);
+    if (listVisible_) for (auto& [id,goal]:names_.tracked) {
+        if (names_.source(id)==Source::Global) global=true;
+        else local=true;
+    }
+    if (listVisible_) for (auto& [id,goal]:names_.tracked) ids.insert(id);
+    std::string localIds,globalIds;
+    bool nearbyNeeded=false;
+    for (const auto& id:ids) {
+        const auto source=names_.source(id);
+        nearbyNeeded|=source==Source::Nearby;
+        (source==Source::Global?globalIds:localIds)+=id+"\n";
+    }
+    // The game uses a legacy code page. Fall back to an unfiltered
+    // scan when section IDs cannot be compared directly as ASCII.
+    for (auto* filter:{&localIds,&globalIds})
+        if (filter->size()>8192 || std::any_of(filter->begin(),filter->end(),
+            [](unsigned char c){ return c>=128; })) filter->clear();
+    index::watch(now,local,global,nearbyNeeded,localIds,globalIds,listVisible_ || !gameplay);
+    const auto nearby=index::sample(index::Scan::Local,now), all=index::sample(index::Scan::Global,now);
+    const bool freshLocal=nearby.ticket!=localTicket_,freshGlobal=all.ticket!=globalTicket_;
+    localTicket_=nearby.ticket;
+    globalTicket_=all.ticket;
+    goals_.clear();
+    auto add=[&](const std::string& id) -> Progress& {
+        auto& p=goals_[id];
+        p.source=names_.source(id);
+        if (names_.tracked.count(id)) p.goal=names_.tracked.at(id);
+        return p;
+    };
+    for (auto& id:ids) add(id);
+    auto aggregate=[&](const index::State& state,bool world) {
+        if (!state.result) return;
+        auto& data=*state.result;
+        for (auto& [id,n]:data.carried) {
+            if (!goals_.count(id)) continue;
+            auto& p=add(id);
+            if ((p.source==Source::Global)==world) p.carried=n;
+        }
+        for (auto& row:data.rows) {
+            if (!goals_.count(row.section)) continue;
+            auto& p=add(row.section);
+            if (world ? p.source==Source::Global :
+                p.source==Source::Nearby && data.actor.distance(data.bags.at(row.bag).position)<=radius_)
+                p.stored+=row.count;
+        }
+    };
+    aggregate(nearby,false);
+    aggregate(all,true);
+    if (book) notebook_->progress.clear();
+    for (auto& [id,p]:goals_) {
+        bool world=p.source==Source::Global;
+        p.known=bool(world?all.result:nearby.result);
+        if (book && (!gameplay || (world?freshGlobal:freshLocal))) notebook_->progress.emplace(id,p);
+    }
+    return book && gameplay && (freshLocal || freshGlobal)?notebook_->complete(*noteChanges_):std::string{};
+}
+
+void Panel::shopping(float s,ImFont* heading,const notes::Status& status,notes::Changes& changes,
+                     uint64_t now,bool inItems) {
+    constexpr auto popup="Shopping list###trackedItems";
+    if (openList_) {
+        ImGui::OpenPopup(popup);
+        confirmClear_.clear();
+        openList_=false;
+    }
+    listVisible_=false;
+    if (!ImGui::IsPopupOpen(popup)) return;
+    const auto display=ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowSize({std::min(display.x*.94f,70*s),std::min(display.y*.72f,
+        std::max(12.f,7.f+1.65f*float(names_.tracked.size()))*s)});
+    ImGui::SetNextWindowPos({display.x*.5f,display.y*.52f},ImGuiCond_Always,{.5f,.5f});
+    if (!ImGui::BeginPopupModal(popup,nullptr,plain)) return;
+    const auto size=ImGui::GetWindowSize();
+    icons.background(size.x,size.y);
+    icons.pane(0,size.x,size.y,s);
+    const bool ready=loaded_ && status.result.load()==notes::Result::Ready;
+    listVisible_=true;
+    if (observing) browser::request(true);
+    if (inItems && observing) request(now);
+    auto snap=observing ? read(now) : nullptr;
+    auto catalog=browser::catalog();
+    auto counts=snap ? holdings(*snap,radius_) : std::map<std::string,Holdings>{};
+    title(heading,s,"Shopping list");
+    ImGui::SameLine(14*s);
+    ImGui::SetNextItemWidth(16*s);
+    ImGui::InputTextWithHint("##trackedSearch","Filter name or ID",listQuery_,sizeof listQuery_);
+    ImGui::SameLine();
+    ImGui::Checkbox("Still needed",&outstanding_);
+    bool known=true;
+    int done=0;
+    for (auto& [id,goal]:names_.tracked) {
+        auto& p=goals_[id];
+        if (!p.known || p.source!=names_.source(id)) { known=false; continue; }
+        if (p.carried+p.stored>=goal) ++done;
+        // Only local stock can be reserved by the craft solver.
+        auto& stock=counts[id];
+        stock.owned=p.carried+p.stored;
+        if (p.source==notes::Source::Inventory) stock.stored=0;
+    }
+    if (inItems && snap && catalog) {
+        auto plan=trackedCrafts(*catalog,names_.tracked,counts);
+        ImGui::SameLine(45*s);
+        ImGui::BeginDisabled(!known || plan.targets.empty());
+        if (ImGui::Button("Plan tracked crafts",{13*s,0})) {
+            auto& b=browser_;
+            b.planner.cancel();
+            b.chainRoot=plan.targets.begin()->first;
+            b.planner.options=std::move(plan);
+            openTrackedPlan_=true;
+            ImGui::CloseCurrentPopup();
+            listVisible_=false;
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Replace the current plan with all missing recipe outputs (up to 9999 each).\nReserves tracked stock. Starts with unlocked recipes, pack and nearby bags.");
+    }
+    ImGui::SameLine(ImGui::GetWindowWidth()-8*s);
+    if (ImGui::Button("Close",{7*s,0}) || ImGui::IsKeyPressed(ImGuiKey_F24,false)) {
+        ImGui::CloseCurrentPopup();
+        listVisible_=false;
+        if (inItems) request(0);
+    }
+    text(muted,"Nearby: "+number(radius_)+" m   /   Global: all indexed stashes   /   Both include inventory");
+    if (!ready || full_) text(amber,"Settings unavailable or not saved. Check stashes.json.");
+    else if (!known) text(amber,"Waiting for fresh inventory or stash counts...");
+    else {
+        text(green,number(done)+" / "+number(int(names_.tracked.size()))+" goals met"+
+             (ticket_ && status.saved.load()!=ticket_?"     Saving...":""));
+    }
+    auto next=names_;
+    std::set<std::string> completed;
+    const bool linksReady=!notebook_ || (noteStatus_ && notebook_->ensure_loaded(*noteStatus_));
+    if (ready && !full_ && linksReady && done) {
+        for (const auto& [id,goal]:names_.tracked) {
+            const auto& p=goals_.at(id);
+            if (p.known && p.source==names_.source(id) && p.carried+p.stored>=goal &&
+                (!notebook_ || !notebook_->pending_link(id))) completed.insert(id);
+        }
+    }
+    if (confirmClear_!=completed) confirmClear_.clear();
+    ImGui::SameLine(ImGui::GetWindowWidth()-22*s);
+    if (confirmClear_.empty()) {
+        ImGui::BeginDisabled(completed.empty());
+        if (ImGui::SmallButton("Clear completed")) confirmClear_=completed;
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Applies to the whole list. Keeps Notes and goals with pending linked tasks.");
+    } else {
+        if (ImGui::SmallButton(("Clear "+number(int(completed.size()))+" goals?").c_str())) {
+            for (const auto& id:completed) { next.tracked.erase(id); next.sources.erase(id); }
+            confirmClear_.clear();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Cancel")) confirmClear_.clear();
+    }
+    auto header=ImGui::GetCursorScreenPos();
+    cell(header,0,21*s,amber,"Item");
+    for (auto [x,label]:{std::pair{21,"Scope"},{32,"Carry"},{38,"Stored"},{45,"Goal"},{55,"Need"}})
+        cell(header,x*s,(x+6)*s,amber,label);
+    ImGui::Dummy({0,1.3f*s});
+    ImGui::Separator();
+    ImGui::BeginChild("trackedRows");
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{.25f*s,.15f*s});
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{.25f*s,.15f*s});
+    int shown=0;
+    for (auto& [id,goal]:names_.tracked) {
+        const auto have=goals_[id];
+        const bool valid=have.known && have.source==names_.source(id);
+        const auto need=std::max<int64_t>(0,goal-have.carried-have.stored);
+        const Item* item=nullptr;
+        if (catalog && catalog->ids.count(id)) item=&catalog->rows[catalog->ids.at(id)].item;
+        else if (snap && snap->items.count(id)) item=&snap->items.at(id);
+        auto& name=item?item->name:id;
+        if ((valid && outstanding_ && !need) || !item_matches(listQuery_,name,id)) continue;
+        ImGui::PushID(id.c_str());
+        auto pos=ImGui::GetCursorScreenPos();
+        if (shown%2==0) ImGui::GetWindowDrawList()->AddRectFilled(pos,{pos.x+ImGui::GetContentRegionAvail().x,pos.y+1.45f*s},hover);
+        if (item) thumbnail(icons,*item,pos,.15f*s,s,1.45f*s);
+        pos.y+=.16f*s;
+        cell(pos,2.2f*s,20.7f*s,ink,name);
+        auto value=[&](int64_t n){return valid?std::to_string(n):std::string("-");};
+        cell(pos,32*s,37.8f*s,ink,value(have.carried));
+        cell(pos,38*s,44.7f*s,muted,names_.source(id)==notes::Source::Inventory?"-":value(have.stored));
+        cell(pos,55*s,60.5f*s,!valid?muted:need?amber:green,valid && !need?"Done":value(need));
+        ImGui::Dummy({20.7f*s,1.45f*s});
+        right_click(id,name);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s",name.c_str(),id.c_str());
+        ImGui::SameLine(21*s);
+        ImGui::BeginDisabled(!ready);
+        ImGui::SetNextItemWidth(10.3f*s);
+        int source=int(names_.source(id));
+        if (ImGui::Combo("##source",&source,"Nearby\0Inventory\0Global\0")) {
+            if (source) next.sources[id]=source;
+            else next.sources.erase(id);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Inventory includes equipped items and belt.\nNearby and Global add stashes. Linked tasks follow this goal.");
+        ImGui::SameLine(45*s);
+        ImGui::SetNextItemWidth(9*s);
+        int n=goal;
+        if (ImGui::InputInt("##goal",&n,1,10)) next.tracked[id]=std::clamp(n,1,1000000);
+        ImGui::SameLine(61*s);
+        if (ImGui::Button("Remove")) { next.tracked.erase(id); next.sources.erase(id); }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+        ++shown;
+    }
+    ImGui::PopStyleVar(2);
+    if (!shown) text(muted,names_.tracked.empty()?"No tracked items yet.":"No items match this filter.");
+    if (next.tracked!=names_.tracked || next.sources!=names_.sources) save_settings(std::move(next),changes);
+    ImGui::EndChild();
+    menu();
+    ImGui::EndPopup();
 }
 
 void Panel::quick(float s, const notes::Status& status, notes::Changes& changes) {
@@ -976,6 +1503,7 @@ void Panel::quick(float s, const notes::Status& status, notes::Changes& changes)
                 configured = !configured;
                 changed = true;
             }
+            if (width>0) right_click(key,name);
             if (changed) {
                 if (configured) next.targets[key] = goal = have;
                 else { next.targets.erase(key); goal = extras_ ? 0 : have; }
@@ -1081,6 +1609,7 @@ void Panel::quick(float s, const notes::Status& status, notes::Changes& changes)
     ImGui::EndChild();
     ImGui::PopStyleColor();
     if (edit) save_settings(std::move(next),changes);
+    menu();
     text(missing || unresolved || full_ ? amber : green,full_ ? "Settings full. Changes not saved." :
         number(storeTotal)+" to store   /   "+number(takeTotal)+" to take   /   "+number(unresolved)+
         " unrouted   /   "+number(omitted)+" skipped   /   "+number(missing)+" short (* stock or whole boxes)");
@@ -1104,7 +1633,11 @@ void Panel::center(float s, ImFont* heading, const notes::Status& status, notes:
     ImGui::SameLine(ImGui::GetCursorPosX()+w*.52f);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::SliderInt("##radius",&radius_,5,150,"Radius  %d m",ImGuiSliderFlags_AlwaysClamp)) select_bag(0);
-    if (ImGui::Selectable(("All rucksacks    /    "+number(int(view_.bags.size()))).c_str(),!bag_)) select_bag(0);
+    if (ImGui::Selectable(("All rucksacks    /    "+number(int(view_.bags.size()))).c_str(),!bag_,0,{w*.52f,0})) select_bag(0);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(bool(review_) || drag_.limit || !observing);
+    if (ImGui::SmallButton("Global stashes")) show_index();
+    ImGui::EndDisabled();
     const float height = std::floor(ImGui::GetContentRegionAvail().y*.40f);
     ImGui::BeginChild("bags",{w*.52f,height});
     int dropped = 0;
@@ -1204,6 +1737,13 @@ void Panel::center(float s, ImFont* heading, const notes::Status& status, notes:
     }
     ImGui::EndDisabled();
     quick(s,status,changes);
+    ImGui::BeginDisabled(bool(review_) || drag_.limit);
+    if (ImGui::SmallButton("Shopping list")) openList_=true;
+    if (!selected_.section.empty() && loaded_ && status.result.load()==notes::Result::Ready) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Track selected")) track({{selected_.section,1}},changes);
+    }
+    ImGui::EndDisabled();
     ImGui::SameLine();
     if (full_ || result==notes::Result::Invalid) text(amber,"Check stashes.json");
     else if (result==notes::Result::Conflict) text(amber,"Unsaved: stashes.json changed externally");
@@ -1219,6 +1759,18 @@ void Panel::center(float s, ImFont* heading, const notes::Status& status, notes:
     text(amber,resultText.empty() ? "Double-click or drop to transfer" : resultText);
 }
 
+void Panel::reset_artifacts() {
+    search_.cancel();
+    plan_.reset(*data_,radius_,pool_,names_.excludedArtifacts);
+    plan_.acquisition=acquisition_;
+    for (auto& a:plan_.available)
+        if (a.bag==-2 && avoid_.count(a.section)) a.usable=false;
+    for (int i:locks_)
+        if (i<int(plan_.available.size()) && plan_.available[i].bag==-1 && plan_.available[i].usable)
+            plan_.locked.insert(i);
+    locks_=plan_.locked;
+}
+
 void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const notes::Status& status,notes::Changes& changes) {
     auto& p=plan_;
     auto& belt=data_->belt;
@@ -1230,7 +1782,7 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
         "Chem. burn","Explosion","Bullet-proof"};
     using Phase=ArtifactSearch::State;
     const auto& excluded=names_.excludedArtifacts;
-    auto reset=[&]{search_.cancel(); p.reset(*data_,radius_,pool_,excluded);};
+    auto reset=[&]{reset_artifacts();};
     const bool ready=loaded_ && status.result.load()==notes::Result::Ready;
     auto include=[&](const std::vector<int>& rows,bool use) {
         auto next=names_;
@@ -1267,10 +1819,12 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
             start=ImGui::GetCursorScreenPos().x-pos.x;
         }
         if (ImGui::Selectable("##inspect",inspected_==i,0,{width-start,1.35f*s})) inspected_=i;
+        right_click(a.section,item.name);
         const auto left=thumbnail(icons,item,pos,start,s,1.35f*s);
         cell(pos,left,width-4*s,a.usable ? ink : muted,item.name);
         cell(pos,width-4*s,width,a.bag==-2 ? amber : green,
-            a.bag==-2 ? (belt.recipes.count(a.section) ? "Craft" : "Find") :
+            a.bag==-2 ? (avoid_.count(a.section)?"Skip":belt.recipes.count(a.section) ? "Craft" : "Find") :
+            locks_.count(i) ? "Lock" :
             a.bag<0 ? "Belt" : a.bag==0 ? "Pack" : "#"+code(view_,a.bag),true);
         if (ImGui::IsItemHovered()) {
             ImGui::BeginTooltip();
@@ -1296,7 +1850,9 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
         for (auto mode:{Pool::Owned,Pool::Unlocked,Pool::All}) {
             if (mode!=Pool::Owned) ImGui::SameLine();
             if (ImGui::RadioButton(mode==Pool::Owned?"Owned":mode==Pool::Unlocked?"Unlocked":"All",pool_==mode)) {
-                pool_=mode; reset(); inspected_=-1;
+                pool_=mode;
+                if (pool_==Pool::Owned) { acquisition_=Acquisition::Standard; avoid_.clear(); }
+                reset(); inspected_=-1;
             }
         }
         ImGui::SetNextItemWidth(-1);
@@ -1609,6 +2165,79 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
         ImGui::TextWrapped("No target: the bright band shows the gain or loss from your belt (white line).");
     } else {
         title(heading,s,"Suggested belt");
+        ImGui::SameLine();
+        if (ImGui::SmallButton(tools_?"Hide options":"Acquisition & profiles")) tools_=!tools_;
+        const bool hasTargets=std::any_of(touched_.begin(),touched_.end(),[](bool v){return v;});
+        auto calculate=[&] {
+            reset();
+            showItem_=false;
+            if (hasTargets) p.begin(targets_,wanted_,touched_);
+        };
+        if (tools_) {
+            auto mode=[&](const char* label,Acquisition value) {
+                if (ImGui::RadioButton(label,acquisition_==value)) {
+                    acquisition_=value;
+                    if (value==Acquisition::Standard) avoid_.clear();
+                    else if (pool_==Pool::Owned) pool_=Pool::All;
+                    calculate();
+                }
+            };
+            mode("Standard",Acquisition::Standard);
+            ImGui::SameLine();
+            mode("+1 max",Acquisition::One);
+            ImGui::SameLine();
+            mode("Fewest new",Acquisition::Fewest);
+            ImGui::TextWrapped("Minimize shortfall first, then new copies. Choose Unlocked or All on the left. +1 allows at most one addition.");
+            ImGui::SetNextItemWidth(8*s);
+            ImGui::Combo("##profiles",&profile_,"Profile 1\0Profile 2\0Profile 3\0");
+            ImGui::SameLine();
+            const auto& saved=names_.artifactTargets[profile_];
+            ImGui::BeginDisabled(!ready || !hasTargets);
+            if (ImGui::Button(saved.empty()?"Save targets":"Overwrite")) {
+                auto next=names_;
+                auto& slot=next.artifactTargets[profile_];
+                slot.clear();
+                for (int i=0;i<20;++i) if (touched_[i] && i!=9 && i!=10)
+                    slot[i]=i<9 ? targets_[i] : wanted_[i-11];
+                save_settings(std::move(next),changes);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!ready || saved.empty());
+            if (ImGui::Button("Load")) {
+                targets_={}; wanted_={}; touched_={};
+                for (auto [i,v]:saved) {
+                    touched_[i]=true;
+                    if (i<9) targets_[i]=std::min(int(v),belt.limit*10000);
+                    else wanted_[i-11]=v;
+                }
+                reset();
+                showItem_=false;
+                p.begin(targets_,wanted_,touched_);
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Restore target values only. Resistances are limited by current difficulty.");
+            const bool canLock=inspected_>=0 && p.available[inspected_].bag==-1 && p.available[inspected_].usable;
+            ImGui::BeginDisabled(!canLock);
+            if (ImGui::SmallButton(locks_.count(inspected_)?"Unlock piece":"Lock piece")) {
+                if (!locks_.erase(inspected_)) locks_.insert(inspected_);
+                calculate();
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Select an equipped piece on the left to require it.\nLocks clear on a new inventory sample, exclusion or closing this tab.");
+            ImGui::SameLine();
+            if (ImGui::SmallButton(("Clear locks ("+number(int(locks_.size()))+")").c_str())) {
+                locks_.clear(); calculate();
+            }
+            if (!avoid_.empty() && ImGui::SmallButton(("Restore skipped additions ("+number(int(avoid_.size()))+")").c_str())) {
+                avoid_.clear(); calculate();
+            }
+            ImGui::Separator();
+        } else if (acquisition_!=Acquisition::Standard || !locks_.empty()) {
+            text(amber,std::string(acquisition_==Acquisition::One?"+1 max":acquisition_==Acquisition::Fewest?"Fewest new":"Standard")+
+                "   /   Locked: "+number(int(locks_.size()))+"   /   Skipped: "+number(int(avoid_.size())));
+        }
         if (!p.problem.empty()) { ImGui::TextWrapped("%s",p.problem.c_str()); return; }
         if (!p.started) {
             ImGui::TextWrapped("Choose targets and calculate a combination. Select an artifact to inspect it. Excluding a type affects every copy.");
@@ -1648,21 +2277,71 @@ void Panel::artifacts(int column,float s,ImFont* heading,uint64_t now,const note
                 p.best.deficit && search_.state==Phase::Optimal ? "Minimum shortfall" :
                 p.best.deficit && p.truncated ? "Estimate" : "";
             text(muted,number(p.best.slots)+" / "+number(p.capacity)+" slots"+(*note ? std::string("   /   ")+note : ""));
+            if (acquisition_!=Acquisition::Standard) {
+                const bool proven=!busy && search_.state==Phase::Optimal;
+                text(proven?green:amber,number(p.best.hypothetical)+" new"+
+                    (proven?(p.best.deficit?"   /   Minimum for best fit":"   /   Minimum needed"):"   /   Best found"));
+                std::map<std::string,int> need;
+                for (int i=0;i<p.best.used;++i) {
+                    const auto& a=p.available[p.best.picks[i]];
+                    if (a.bag==-2) ++need[a.section];
+                }
+                if (!need.empty()) {
+                    ImGui::BeginChild("additions",{0,std::min(5.f,1.8f*float(need.size()))*s});
+                    bool changed=false;
+                    for (auto& [key,count]:need) {
+                        ImGui::PushID(key.c_str());
+                        ImGui::BeginDisabled(busy);
+                        const bool skip=ImGui::SmallButton("Skip");
+                        ImGui::EndDisabled();
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Find an alternative without acquiring this type. Owned copies still count.");
+                        ImGui::SameLine();
+                        inline_icon(icons,data_->items.at(key));
+                        textWrapped(amber,number(count)+"x "+data_->items.at(key).name);
+                        ImGui::PopID();
+                        if (skip) { avoid_.insert(key); changed=true; break; }
+                    }
+                    ImGui::EndChild();
+                    if (changed) { calculate(); return; }
+                }
+            }
+            const bool scroll=tools_ || acquisition_!=Acquisition::Standard || p.best.used>14;
+            if (scroll) ImGui::BeginChild("plannedPieces",{0,std::clamp(ImGui::GetContentRegionAvail().y-10*s,3*s,1.65f*s*std::max(2,p.best.used))});
             for (int i=0;i<p.best.used;i++) {
                 ImGui::PushID(i);
                 row(p.best.picks[i]);
                 ImGui::PopID();
             }
+            if (scroll) ImGui::EndChild();
             const auto order=p.missing();
             ImGui::BeginDisabled(busy || order.empty());
             if (ImGui::Button(("Retrieve missing ("+number(p.best.fetch)+")").c_str()))
                 submit(data_,order,radius_,now);
             ImGui::EndDisabled();
-            ImGui::TextWrapped("Retrieves only real bag items. Craft and Find are estimates. Arrange your belt manually.");
+            ImGui::BeginDisabled(!ready || busy || !p.best.used);
+            if (ImGui::Button("Track suggested belt")) {
+                std::map<std::string,int> goals;
+                for (int i=0;i<p.best.used;i++) ++goals[p.available[p.best.picks[i]].section];
+                if (p.best.hypothetical) {
+                    const auto have=holdings(*data_,radius_);
+                    std::map<std::string,int> need;
+                    for (int i=0;i<p.best.used;++i) {
+                        const auto& a=p.available[p.best.picks[i]];
+                        if (a.bag==-2) ++need[a.section];
+                    }
+                    for (auto& [key,n]:need) if (have.count(key))
+                        goals[key]=std::max(goals[key],int(std::min<int64_t>(1000000,have.at(key).total()+n)));
+                }
+                track(goals,changes);
+            }
+            ImGui::EndDisabled();
+            ImGui::TextWrapped(p.best.hypothetical?"Craft and Find are estimates. For recipes: Items > Shopping list > Plan tracked crafts.":
+                "Retrieves only real bag items. Craft and Find are estimates. Arrange your belt manually.");
         }
         ImGui::TextWrapped("%s",stash::status().c_str());
         if (inspected_>=0) {
             const auto& key=p.available[inspected_].section;
+            inline_icon(icons,data_->items.at(key));
             text(amber,data_->items.at(key).name+(p.available[inspected_].slots==2 ? "  /  2 slots" : ""));
             ImGui::BeginChild("recipes");
             if (auto it=belt.recipes.find(key);it!=belt.recipes.end()) {
@@ -1862,37 +2541,216 @@ static void recipeTree(browser::Browser&,const browser::Catalog&,const browser::
 static void recipeTotals(browser::ChartView&,const browser::Catalog&,const browser::Chain&,
                          const Icons&,float,bool);
 
-static void recipeWindow(browser::Browser& b,const browser::Catalog& data,const Icons& icons,
-                         float s,ImFont* heading,bool open,int radius,uint64_t now) {
+static void recipePlan(browser::Browser& b,std::shared_ptr<const browser::Catalog> data,
+                       const Icons& icons,float s,int radius,uint64_t now,bool writable,
+                       std::map<std::string,int>& shopping) {
+    auto& p=b.planner;
+    auto& o=p.options;
+    const auto& rows=data->rows;
+    const int root=b.chainRoot;
+    auto stock=now?read(now):nullptr;
+    auto hint=[](const char* str) { if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",str); };
+    inline_icon(icons,rows[root].item);
+    textWrapped(amber,rows[root].item.name);
+    text(muted,"Make (0 = max)");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(8*s);
+    if (ImGui::InputInt("##make",&o.quantity,1,10))
+        o.quantity=std::clamp(o.quantity,0,9999);
+    hint("Additional copies. Zero selects the maximum available.");
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button,o.quantity?hover:selected);
+    if (ImGui::Button("Maximum")) o.quantity=0;
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (!o.quantity) o.targets.erase(root);
+    const bool pinned=o.targets.count(root)!=0;
+    if (ImGui::Button(pinned?"Remove goal":"Add goal")) {
+        if (pinned) o.targets.erase(root);
+        else o.targets[root]=o.quantity=std::max(1,o.quantity);
+    }
+    hint("Keep this quantity when opening another recipe during this PDA visit.\nAll goals share the same supplies.");
+    if (o.targets.count(root)) {
+        o.quantity=std::max(1,o.quantity);
+        o.targets[root]=o.quantity;
+    }
+    if (!o.targets.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button(("Clear goals ("+number(int(o.targets.size()))+")").c_str())) o.targets.clear();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(p.reserves?"Back to plan":"Reserve items")) p.reserves=!p.reserves;
+    ImGui::Checkbox("Nearby stashes",&o.stashes);
+    ImGui::SameLine();
+    ImGui::Checkbox("Use intermediates",&o.intermediates);
+    hint("Use existing ingredients that could otherwise be crafted.");
+    ImGui::SameLine();
+    ImGui::Checkbox("Include pack",&o.pack);
+    hint("Includes eligible backpack items. Equipped and belted items are excluded.");
+    ImGui::SameLine();
+    ImGui::Checkbox("Unlocked only",&o.unlocked);
+    hint("Uses each known recipe separately. Locked intermediates can still be supplied directly.");
+    textWrapped(muted,(o.stashes?"Stashes within "+number(radius)+" m":std::string(o.pack?"Backpack only":"No stock selected"))+
+        "   /   "+(o.unlocked?"Known recipes":"All recipes")+
+        "   /   Optimizes for 100% success. Does not check anomaly access.");
+    ImGui::Separator();
+    // Keep the reserve editor alive while typing. Its rows depend only on
+    // available stock, not on how many units have been set aside.
+    if (!p.reserves || !p.result || !stock || !p.sameSupplies(data,stock,root,radius))
+        p.update(data,stock,root,radius);
+    if (!stock) { text(amber,"Waiting for a current inventory..."); return; }
+    auto plan=p.result;
+    if (!plan) { text(muted,"Comparing recipe combinations..."); return; }
+    if (!plan->error.empty()) { textWrapped(amber,plan->error); return; }
+    if (p.reserves) {
+        textWrapped(muted,"Keep these quantities out of the plan. Click All to protect an ingredient.");
+        if (ImGui::Button("Clear reserves")) o.reserve.clear();
+        ImGui::BeginChild("recipeReserves",{0,0},ImGuiChildFlags_Borders);
+        for (auto [id,n]:plan->available) {
+            ImGui::PushID(id);
+            int keep=o.reserve.count(id)?o.reserve.at(id):0;
+            ImGui::SetNextItemWidth(8*s);
+            bool change=ImGui::InputInt("##leave",&keep,1,10);
+            ImGui::SameLine();
+            if (ImGui::Button("All")) { keep=n; change=true; }
+            if (change) {
+                if (keep>0) o.reserve[id]=std::min(n,keep);
+                else o.reserve.erase(id);
+            }
+            ImGui::SameLine();
+            inline_icon(icons,rows[id].item);
+            textWrapped(keep?amber:ink,number(n)+" available   /   "+rows[id].item.name);
+            ImGui::PopID();
+        }
+        if (plan->available.empty()) text(muted,"No relevant supplies found.");
+        ImGui::EndChild();
+        return;
+    }
+    const bool expected=b.chart.expected && plan->chances;
+    const bool ready=plan->missing.empty();
+    std::string summary=(ready?(o.quantity?"Can make: ":"Maximum: "):"Short of supplies for: ")+
+        number(plan->copies)+"x "+rows[root].item.name;
+    for (auto [id,n]:o.targets) if (id!=root) summary+="  +  "+number(n)+"x "+rows[id].item.name;
+    summary+="   /   "+std::to_string(plan->attempts)+" attempts";
+    if (!o.reserve.empty()) summary+="   /   Reserves applied";
+    textWrapped(ready?green:amber,summary);
+    if (expected) textWrapped(amber,"Same mix with failures: ~"+quantity(plan->average)+
+        " attempts. Average costs only; failure drops not reused.");
+    else if (b.chart.expected) text(amber,"Unknown chances. Showing successful attempts only.");
+    if (!o.quantity && ready && plan->copies<9999) {
+        if (ImGui::Button("What do I need for one more?")) o.quantity=plan->copies+1;
+    }
+    const float left=std::floor(ImGui::GetContentRegionAvail().x*.62f);
+    text(amber,"Craft in this order");
+    ImGui::SameLine(left+s);
+    text(amber,expected?"Average inputs":"Supplies");
+    ImGui::BeginChild("recipeOrder",{left,0},ImGuiChildFlags_Borders);
+    int step=0;
+    for (const auto& task:plan->order) {
+        const auto& item=rows[task.id];
+        const auto& recipe=item.recipes[task.route];
+        const auto pos=ImGui::GetCursorScreenPos();
+        const float gap=thumbnail(icons,item.item,pos,0,s,1.8f*s);
+        ImGui::Indent(gap);
+        textWrapped(ink,number(++step)+".   "+number(task.count)+"x "+item.item.name+
+            (item.recipes.size()>1?"   /   Route "+number(task.route+1):""));
+        textWrapped(IM_COL32(133,201,216,255),recipe.info+
+            (expected?"   /   ~"+quantity(task.attempts)+" attempts":""));
+        std::string inputs;
+        for (int id:task.inputs) {
+            if (!inputs.empty()) inputs+="  +  ";
+            inputs+=rows[id].item.name;
+        }
+        textWrapped(muted,"Per attempt: "+inputs);
+        ImGui::Unindent(gap);
+        ImGui::Separator();
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("recipeSupplies",{0,0},ImGuiChildFlags_Borders);
+    auto line=[&](int id,const std::string& n,ImU32 color) {
+        const auto& item=rows[id].item;
+        const float gap=thumbnail(icons,item,ImGui::GetCursorScreenPos(),0,s,1.35f*s);
+        ImGui::Indent(gap);
+        textWrapped(color,n+"x "+item.name);
+        ImGui::Unindent(gap);
+    };
+    if (expected) {
+        for (auto [id,n]:plan->expectedInputs) {
+            int have=plan->available.count(id)?plan->available.at(id):0;
+            if (o.reserve.count(id)) have=std::max(0,have-o.reserve.at(id));
+            line(id,"~"+quantity(n),n>have+.00001?amber:green);
+        }
+        textWrapped(muted,"Amber: average exceeds stock.");
+    } else {
+        if (!ready) {
+            text(amber,"Still needed");
+            for (auto [id,n]:plan->missing) line(id,number(n),amber);
+            ImGui::BeginDisabled(!writable);
+            if (ImGui::Button("Track shortages")) shopping=shortageGoals(*stock,radius,plan->missing,*data);
+            ImGui::EndDisabled();
+            hint("Set goals to current holdings plus the missing quantities. Existing higher goals are kept.");
+            ImGui::Separator();
+        }
+        text(green,o.pack?(o.stashes?"From pack and stashes":"From pack"):"From stashes");
+        for (auto [id,n]:plan->used) line(id,number(n),ink);
+        if (plan->used.empty()) text(muted,"None");
+    }
+    ImGui::EndChild();
+}
+
+static void recipeWindow(browser::Browser& b,std::shared_ptr<const browser::Catalog> catalog,const Icons& icons,
+                         float s,ImFont* heading,bool open,int radius,uint64_t now,bool writable,
+                         std::map<std::string,int>& shopping,bool tracked=false) {
+    const auto& data=*catalog;
+    auto& planner=b.planner;
     constexpr auto popup="Full recipe chain###recipeChain";
     if (open) ImGui::OpenPopup(popup);
-    if (!ImGui::IsPopupOpen(popup)) { b.chainRoot=-1; return; }
+    if (!ImGui::IsPopupOpen(popup)) { b.chainRoot=-1; planner.cancel(); return; }
     const auto display=ImGui::GetIO().DisplaySize;
     auto& view=b.chart;
-    if (open) view={};
+    if (open) {
+        view={};
+        planner.active=tracked;
+        planner.reserves=false;
+        auto& o=planner.options;
+        o.quantity=o.targets.count(b.chainRoot)?o.targets.at(b.chainRoot):0;
+    }
     ImGui::SetNextWindowSize({display.x*.91f,display.y*.83f});
     ImGui::SetNextWindowPos({display.x*.5f,display.y*.5f},ImGuiCond_Always,{.5f,.5f});
     if (!ImGui::BeginPopupModal(popup,nullptr,plain)) return;
     title(heading,s,"TRANSMUTATION");
     ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Button,view.tree?hover:selected);
-    if (ImGui::Button("Flowchart",{8*s,0})) view.tree=false;
+    ImGui::PushStyleColor(ImGuiCol_Button,view.tree || planner.active?hover:selected);
+    if (ImGui::Button("Flowchart",{8*s,0})) view.tree=planner.active=false;
     ImGui::PopStyleColor();
     ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Button,view.tree?selected:hover);
-    if (ImGui::Button("Tree",{5*s,0})) view.tree=true;
+    ImGui::PushStyleColor(ImGuiCol_Button,view.tree && !planner.active?selected:hover);
+    if (ImGui::Button("Tree",{5*s,0})) { view.tree=true; planner.active=false; }
     ImGui::PopStyleColor();
     ImGui::SameLine();
     ImGui::Checkbox("Account for failed attempts",&view.expected);
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button,planner.active?selected:hover);
+    if (ImGui::Button("Planner",{7*s,0})) planner.active=true;
+    ImGui::PopStyleColor();
     ImGui::SameLine(ImGui::GetWindowWidth()-7*s);
     if (ImGui::Button("Close",{6*s,0}) || ImGui::IsKeyPressed(ImGuiKey_F24,false) ||
         b.chainRoot<0 || b.chainRoot>=int(data.rows.size())) {
         b.chainRoot=-1;
+        planner.cancel();
         ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
         return;
     }
     ImGui::Separator();
+    if (planner.active) {
+        recipePlan(b,catalog,icons,s,radius,now,writable,shopping);
+        if (!shopping.empty()) { ImGui::CloseCurrentPopup(); planner.cancel(); b.chainRoot=-1; }
+        ImGui::EndPopup();
+        return;
+    }
+    planner.cancel();
     browser::Chain chain;
     if (!chain.resolve(data,b.chainRoot,b.routes,view.expected) || (view.expected && !chain.known)) {
         textWrapped(amber,"Incomplete chain or unknown outcome. Totals unavailable.");
@@ -1904,6 +2762,7 @@ static void recipeWindow(browser::Browser& b,const browser::Catalog& data,const 
     const auto& rows=data.rows;
     double total=0;
     for (auto [id,n]:chain.materials) total+=n;
+    inline_icon(icons,rows[b.chainRoot].item);
     textWrapped(green,rows[b.chainRoot].item.name+"   /   "+quantity(chain.attempts)+
         (chain.attempts==1?" attempt":" attempts")+"   /   "+quantity(total)+(total==1?" base item":" base items")+
         (view.expected?"   /   "+quantity(chain.failures)+" Cobblestone produced":""));
@@ -1945,6 +2804,21 @@ static void recipeWindow(browser::Browser& b,const browser::Catalog& data,const 
         if (ImGui::IsItemHovered()) ImGui::SetTooltip(
             "Uses stored intermediates first. Excludes pack, belt and existing results.\n"
             "Does not check unlocks or anomaly access. No items are moved.");
+        if (view.shortages && !stock.missing.empty()) {
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!writable);
+            bool pressed=ImGui::Button("Track shortages");
+            ImGui::EndDisabled();
+            if (pressed) {
+                shopping=shortageGoals(*stock.snapshot,radius,stock.missing,data);
+                if (!shopping.empty()) {
+                    ImGui::CloseCurrentPopup();
+                    b.chainRoot=-1;
+                    ImGui::EndPopup();
+                    return;
+                }
+            }
+        }
     } else {
         text(muted,"Stash: no current inventory available");
     }
@@ -2048,7 +2922,7 @@ bool Panel::items(float w,float h,float s,ImFont* heading,const notes::Status& s
     auto& b=browser_;
     auto& v=b.view;
     const bool ready=loaded_ && status.result.load()==notes::Result::Ready;
-    if (b.chainRoot<0 && ImGui::IsKeyPressed(ImGuiKey_F24,false)) {
+    if (!indexVisible_ && !listVisible_ && b.chainRoot<0 && ImGui::IsKeyPressed(ImGuiKey_F24,false)) {
         if (ImGui::IsAnyItemActive()) ImGui::ClearActiveID();
         else return false;
     }
@@ -2089,6 +2963,15 @@ bool Panel::items(float w,float h,float s,ImFont* heading,const notes::Status& s
         return true;
     }
     const auto& rows=data->rows;
+    if (!inspect_.empty()) {
+        browser::Location next{};
+        next.mode=v.mode;
+        auto it=data->ids.find(inspect_);
+        if (it!=data->ids.end()) next.locked=it->second;
+        std::snprintf(next.query,sizeof next.query,"%s",inspect_.c_str());
+        b.visit(next);
+        inspect_.clear();
+    }
     const auto& favorites=names_.favoriteItems;
     const float left=std::max(14*s,std::floor(w*.18f)),right=std::floor(w*.335f);
     const float middle=w-left-right;
@@ -2105,6 +2988,8 @@ bool Panel::items(float w,float h,float s,ImFont* heading,const notes::Status& s
     };
     pane("categories",0,left);
     title(heading,s,"Items");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Shopping list")) openList_=true;
     ImGui::Separator();
     auto category=[&](const std::string& name) {
         if (ImGui::Selectable(name.empty()?"All items":name.c_str(),v.category==name) && v.category!=name) {
@@ -2157,13 +3042,13 @@ bool Panel::items(float w,float h,float s,ImFont* heading,const notes::Status& s
     history(true);
     history(false);
     text(amber,v.category.empty()?"All items":"All items / "+v.category);
-    if (v.query[0] && b.chainRoot<0 && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+    if (!ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) && v.query[0] && b.chainRoot<0 && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
         if (ImGui::GetActiveID()==ImGui::GetID("##findItem")) ImGui::ClearActiveID();
         v.query[0]='\0';
         reset();
     }
     ImGui::SetNextItemWidth(-1);
-    if (ImGui::InputTextWithHint("##findItem","Find item (right-click to clear)",v.query,sizeof v.query)) reset();
+    if (ImGui::InputTextWithHint("##findItem","Find item (middle-click to clear)",v.query,sizeof v.query)) reset();
     const float full=ImGui::GetContentRegionAvail().x;
     ImGui::SetNextItemWidth(full*.30f);
     if (ImGui::Combo("##layout",&v.mode,"Compact\0Grid\0Details\0")) { v.scroll=0; b.restore=true; }
@@ -2215,6 +3100,7 @@ bool Panel::items(float w,float h,float s,ImFont* heading,const notes::Status& s
                 next.locked=v.locked==idx ? -1 : idx;
                 b.visit(next);
             }
+            right_click(r.id,r.item.name);
             const bool over=ImGui::IsItemHovered();
             if (over && v.locked<0) b.hovered=idx;
             if (over || v.locked==idx || line%2)
@@ -2247,7 +3133,10 @@ bool Panel::items(float w,float h,float s,ImFont* heading,const notes::Status& s
     if (index<0) {
         title(heading,s,"Item details");
         ImGui::TextWrapped("Hover over an item to inspect it. Click to lock its details, then pin it to compare with other items in the same category.");
-        if (b.pinned>=0) ImGui::TextWrapped("Pinned: %s",rows[b.pinned].item.name.c_str());
+        if (b.pinned>=0) {
+            inline_icon(icons,rows[b.pinned].item);
+            ImGui::TextWrapped("Pinned: %s",rows[b.pinned].item.name.c_str());
+        }
     } else {
         const auto& r=rows[index];
         ImGui::PushFont(heading,std::round(s*1.25f));
@@ -2255,6 +3144,10 @@ bool Panel::items(float w,float h,float s,ImFont* heading,const notes::Status& s
         ImGui::TextWrapped("%s",r.item.name.c_str());
         ImGui::PopStyleColor();
         ImGui::PopFont();
+        ImGui::BeginDisabled(!observing);
+        if (ImGui::SmallButton("Find in stashes")) show_index(r.id);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
         textWrapped(muted,r.id);
         ImGui::Separator();
         auto p=ImGui::GetCursorScreenPos();
@@ -2264,6 +3157,7 @@ bool Panel::items(float w,float h,float s,ImFont* heading,const notes::Status& s
         draw->AddRect(p,corner,rule);
         image(r.item,{p.x+3.1f*s,p.y+2.25f*s},5.8f*s,4.1f*s);
         ImGui::Dummy({6.4f*s,4.6f*s});
+        right_click(r.id,r.item.name);
         ImGui::SameLine();
         ImGui::BeginGroup();
         text(green,r.category+(r.technical?" / Technical":""));
@@ -2289,8 +3183,13 @@ bool Panel::items(float w,float h,float s,ImFont* heading,const notes::Status& s
             ImGui::SameLine();
             if (ImGui::Button("Unlock")) { v.locked=-1; b.hovered=index; }
         }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!ready);
+        if (ImGui::Button(names_.tracked.count(r.id)?"Tracked":"Track")) track({{r.id,1}},changes);
+        ImGui::EndDisabled();
         const auto* base=b.pinned>=0 && b.pinned!=index ? &rows[b.pinned] : nullptr;
         if (base) {
+            inline_icon(icons,base->item);
             textWrapped(ink,"Pinned: "+base->item.name);
             if (base->category!=r.category) { text(muted,"Choose the same category to compare."); base=nullptr; }
         }
@@ -2471,12 +3370,17 @@ bool Panel::items(float w,float h,float s,ImFont* heading,const notes::Status& s
     }
     ImGui::EndChild();
     const bool inspecting=b.chainRoot>=0 && observing;
-    if (inspecting) request(now);
-    recipeWindow(b,*data,icons,s,heading,openChain,radius_,inspecting?now:0);
+    if (inspecting) request(now,false,b.planner.active && b.planner.options.unlocked);
+    std::map<std::string,int> goals;
+    recipeWindow(b,data,icons,s,heading,openChain || openTrackedPlan_,radius_,inspecting?now:0,ready,goals,openTrackedPlan_);
+    openTrackedPlan_=false;
     if (inspecting && b.chainRoot<0) {
         b.chart={};
         request(0);
     }
+    if (!goals.empty()) track(goals,changes);
+    shopping(s,heading,status,changes,now,true);
+    draw_index(s,heading,now);
     return true;
 }
 
@@ -2490,6 +3394,7 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
         if (loaded_) dirty_=true;
     }
     if (next!=data_) {
+        locks_.clear();
         search_.cancel();
         if (!next) plan_={};
         reorder_ = 0;
@@ -2515,8 +3420,7 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
     if (dirty_ && data_) {
         if (showArtifacts) {
             const bool recalculate=plan_.started, preview=plan_.preview;
-            search_.cancel();
-            plan_.reset(*data_,radius_,pool_,names_.excludedArtifacts);
+            reset_artifacts();
             inspected_=-1;
             for (auto& t : targets_) t=std::min(t,data_->belt.limit*10000);
             if (recalculate) plan_.begin(targets_,wanted_,touched_,preview);
@@ -2550,7 +3454,7 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
         search_.seconds=quality_==1 ? 5 : quality_==2 ? 30 : 0;
         search_.update(plan_,now);
     }
-    if (!showItems && ImGui::IsKeyPressed(ImGuiKey_F24,false)) {
+    if (!indexVisible_ && !listVisible_ && !showItems && ImGui::IsKeyPressed(ImGuiKey_F24,false)) {
         if (!confirmation().empty()) confirm(false,now);
         else if (review_) review_.reset();
         else if (reorder_ || drag_.limit || !dial_.row.section.empty()) { cancel_drag(); ImGui::ClearActiveID(); }
@@ -2600,6 +3504,7 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
     ImGui::PushStyleColor(ImGuiCol_ChildBg,IM_COL32(0,0,0,0));
     if (showItems) {
         const bool keep=items(w,h,s,heading,status,changes,now);
+        menu();
         ImGui::PopStyleColor();
         ImGui::End();
         ImGui::PopItemFlag();
@@ -2630,6 +3535,9 @@ bool Panel::draw(uint64_t now, ImFont* face, ImFont* heading, const notes::Statu
         }
         ImGui::EndChild();
     }
+    shopping(s,heading,status,changes,now,false);
+    draw_index(s,heading,now);
+    menu();
     finish_drag();
     finish_dial(now);
     constexpr auto storagePopup = "Special storage###specialStorage";

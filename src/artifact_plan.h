@@ -5,6 +5,7 @@
 
 namespace stash {
 enum class Pool { Owned, Unlocked, All };
+enum class Acquisition { Standard, One, Fewest };
 struct ModifierScale {
     const char* name;
     const char* unit;
@@ -47,8 +48,9 @@ struct ArtifactPlan {
         std::array<int,64> picks{};
         int used = 0, slots = 0, fetch = 0, carried = 0, hypothetical = 0;
         int64_t deficit = 0, penalty = 0, excess = 0;
+        int additions = 0;
         auto rank() const {
-            return std::make_tuple(deficit+excess,penalty,hypothetical,fetch,slots,used,carried);
+            return std::make_tuple(deficit+excess,additions,penalty,hypothetical,fetch,slots,used,carried);
         }
         bool operator<(const Choice& other) const {
             if (rank()!=other.rank()) return rank()<other.rank();
@@ -58,6 +60,14 @@ struct ArtifactPlan {
     std::vector<Artifact> available;
     std::vector<Choice> frontier, next;
     Choice best{};
+    Acquisition acquisition=Acquisition::Standard;
+    std::set<int> locked; // exact equipped rows in this snapshot only
+    int multiplier() const { return acquisition==Acquisition::Standard ? 1 : capacity+1; }
+    int64_t objective(const Choice& c) const { return c.deficit*multiplier()+c.additions; }
+    bool allows(const Choice& c,const Artifact& a) const {
+        return a.usable && c.slots+a.slots<=capacity &&
+            !(acquisition==Acquisition::One && c.hypothetical && a.bag==-2);
+    }
     int capacity = 0, limit = 0;
     size_t parent = 0, cursor = 0;
     bool started = false, truncated = false, preview = false;
@@ -149,7 +159,10 @@ struct ArtifactPlan {
         c.slots+=a.slots;
         if (a.bag>0) ++c.fetch;
         if (a.bag==0) ++c.carried;
-        if (a.bag==-2) ++c.hypothetical;
+        if (a.bag==-2) {
+            ++c.hypothetical;
+            if (acquisition!=Acquisition::Standard) ++c.additions;
+        }
         for (int k=0;k<11;++k) c.effects[k]+=a.values[k];
         for (int k=0;k<int(a.mods.size());++k) c.mods[k]+=a.mods[k];
     }
@@ -169,6 +182,14 @@ struct ArtifactPlan {
         truncated=false;
         parent=cursor=0;
         best={};
+        for (int i:locked) {
+            if (i<0 || i>=int(available.size()) || available[i].bag!=-1 || !allows(best,available[i])) {
+                problem="A locked piece is unavailable. Check your locks and exclusions.";
+                started=false;
+                return;
+            }
+            add(best,i);
+        }
         score(best);
         frontier.assign(1,best);
         // Never lose an eligible current belt to beam pruning. Exclusions
@@ -176,7 +197,17 @@ struct ArtifactPlan {
         Choice equipped;
         for (int i=0;i<int(available.size());++i)
             if (available[i].bag==-1 && available[i].usable) add(equipped,i);
-        consider(equipped);
+        if (best.excess) {
+            // A negative effect on another equipped piece can balance a lock.
+            score(equipped);
+            if (equipped.excess) {
+                problem="No valid equipped starting belt. Check locks and exclusions.";
+                frontier.clear();
+                started=false;
+                return;
+            }
+            best=equipped;
+        } else consider(equipped);
         next.clear();
         next.reserve(192);
         if (live) seed_preview();
@@ -190,7 +221,7 @@ struct ArtifactPlan {
             Choice step=current;
             for (int i=0;i<int(available.size()) && budget>0;++i,--budget) {
                 const auto& a=available[i];
-                if (!a.usable || current.slots+a.slots>capacity ||
+                if (!allows(current,a) ||
                     std::count(current.picks.begin(),current.picks.begin()+current.used,i)>=a.count) continue;
                 Choice candidate=current;
                 add(candidate,i);
@@ -204,7 +235,7 @@ struct ArtifactPlan {
     void prepare_swaps() {
         base={};
         for (int i=0;i<anchor.used;++i)
-            if (i!=drop && i!=second) add(base,anchor.picks[i]);
+            if ((i!=drop && i!=second) || locked.count(anchor.picks[i])) add(base,anchor.picks[i]);
         consider(base);
         singles.clear();
         first=-1;
@@ -231,7 +262,7 @@ struct ArtifactPlan {
         const int i=int(cursor++);
         const auto& a=available[i];
         const auto& from=first<0 ? base : singles[first];
-        if (!a.usable || from.slots+a.slots>capacity ||
+        if (!allows(from,a) ||
             std::count(from.picks.begin(),from.picks.begin()+from.used,i)>=a.count) return;
         auto c=from;
         add(c,i);
@@ -259,15 +290,15 @@ struct ArtifactPlan {
                     }
                 }
                 auto& p=frontier[parent];
-                cursor=p.used ? p.picks[p.used-1] : 0;
+                cursor=p.used>int(locked.size()) ? p.picks[p.used-1] : 0;
                 continue;
             }
             const int index=int(cursor++);
             const auto& a=available[index];
             if (!a.usable || (a.values==Resistances{} && a.mods==Modifiers{})) continue;
             auto c=frontier[parent];
-            if (c.slots+a.slots>capacity) continue;
-            if (c.used>=a.count && c.picks[c.used-a.count]==index) continue;
+            if (!allows(c,a) || locked.count(index)) continue;
+            if (c.used>=int(locked.size())+a.count && c.picks[c.used-a.count]==index) continue;
             // Identical individual copies otherwise crowd distinct plans
             // out of the beam. Consume interchangeable rows in order.
             if (index>0) {

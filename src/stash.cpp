@@ -1,4 +1,5 @@
 #include "stash.h"
+#include "stash_index.h"
 #include "item_browser.h"
 #include <windows.h>
 #include <atomic>
@@ -14,6 +15,7 @@ namespace stash {
 namespace {
 std::atomic<uint64_t> demand{0}, sampled{0}, opened{0};
 std::atomic<bool> inspectBelt{false};
+std::atomic<bool> inspectRecipes{false};
 std::shared_ptr<const Snapshot> latest;
 std::string previous;
 std::mutex guard;
@@ -194,6 +196,158 @@ bool effects(std::string_view text, Resistances& values) {
     return false;
 }
 } // namespace
+
+namespace index {
+namespace {
+std::mutex latch;
+State state;
+uint64_t generation=0;
+std::atomic<uint64_t> active{};
+
+std::shared_ptr<const Index> parse(std::string_view bytes,bool goals=false) {
+    if (bytes.size()>4194304 || bytes.find('\0')!=bytes.npos) return {};
+    auto out=std::make_shared<Index>();
+    int bag=0;
+    int64_t total=0;
+    std::set<std::string> seen;
+    while (!bytes.empty()) {
+        const auto end=bytes.find('\n');
+        if (end>1024) return {};
+        auto line=bytes.substr(0,end);
+        bytes.remove_prefix(end+1);
+        std::string_view f[7];
+        int n=0;
+        for (;;) {
+            if (n==7) return {};
+            auto at=line.find('\t');
+            f[n++]=line.substr(0,at);
+            if (at==line.npos) break;
+            line.remove_prefix(at+1);
+        }
+        auto point=[&](Point& p) {
+            return number(f[n-3],p.x,-10000000,10000000) && number(f[n-2],p.y,-10000000,10000000) &&
+                   number(f[n-1],p.z,-10000000,10000000);
+        };
+        if (out->here.empty()) {
+            if (n!=5 || f[0]!="L" || !identifier(f[1]) || !point(out->actor)) return {};
+            out->here=f[1];
+        } else if (goals && !bag && f[0]=="C" && n==3) {
+            int count;
+            if (f[1].empty() || f[1].size()>128 || !number(f[2],count,1,1000000000) ||
+                (total+=count)>1000000000 || !out->carried.emplace(translated(f[1]),count).second) return {};
+        } else if (f[0]=="B" && n==7) {
+            if (!number(f[1],bag,1,65534) || !identifier(f[2]) || f[3].empty() ||
+                out->bags.size()>=1024 || out->bags.count(bag)) return {};
+            auto& b=out->bags[bag];
+            if (!point(b.position)) return {};
+            b.level=f[2];
+            b.caption=translated(f[3]);
+            b.identity=b.level+":"+std::to_string(bag)+":"+std::to_string(b.position.x)+":"+
+                       std::to_string(b.position.y)+":"+std::to_string(b.position.z);
+            seen.clear();
+        } else if (f[0]=="I" && n==4 && bag) {
+            int count;
+            if (f[1].empty() || f[1].size()>128 || f[2].empty() || !seen.emplace(f[1]).second ||
+                !number(f[3],count,1,1000000000) || (total+=count)>1000000000 || out->rows.size()>=33000) return {};
+            out->rows.push_back({translated(f[1]),translated(f[2]),bag,count});
+        } else if (f[0]=="Z" && n==3 && bytes.empty()) {
+            int expected;
+            if (!number(f[1],expected,0,1024) || !number(f[2],out->skipped,0,expected) ||
+                int(out->bags.size())!=expected-out->skipped) return {};
+            std::sort(out->rows.begin(),out->rows.end(),[](auto& a,auto& b) {
+                return std::tie(a.name,a.section,a.bag)<std::tie(b.name,b.section,b.bag);
+            });
+            return out;
+        } else return {};
+    }
+    return {};
+}
+}
+void start() {
+    std::lock_guard lock(latch);
+    state={++generation};
+    active.store(state.ticket);
+}
+void cancel() {
+    std::lock_guard lock(latch);
+    active.store(0);
+    state={};
+}
+State read() { std::lock_guard lock(latch); return state; }
+uint64_t pending() { return active.load(); }
+void accept(uint64_t ticket,const char* bytes,size_t length,uint64_t now) {
+    const std::string_view data(bytes ? bytes : "",bytes ? length : 0);
+    int percent;
+    const bool more=data.size()<=2 && number(data,percent,0,99);
+    auto result=more ? nullptr : parse(data);
+    std::lock_guard lock(latch);
+    if (!ticket || ticket!=active.load()) return;
+    if (more) { state.percent=percent; return; }
+    state.result=std::move(result);
+    state.percent=state.result ? 100 : -1;
+    state.finished=now;
+    active.store(0);
+}
+namespace {
+struct Watch {
+    State last;
+    uint64_t asked=0, pending=0;
+    std::string ids;
+};
+Watch localWatch,globalWatch;
+bool nearbyEnabled=false;
+std::atomic<bool> watching{};
+Watch& watcher(Scan scan) { return scan==Scan::Global?globalWatch:localWatch; }
+}
+bool include_nearby(uint64_t ticket) {
+    std::lock_guard lock(latch);
+    return localWatch.pending==ticket && nearbyEnabled;
+}
+std::string filter(Scan scan,uint64_t ticket) {
+    std::lock_guard lock(latch);
+    auto& w=watcher(scan);
+    return w.pending==ticket?w.ids:std::string{};
+}
+void watch(uint64_t now,bool local,bool global,bool includeNearby,
+           const std::string& localIds,const std::string& globalIds,bool interactive) {
+    std::lock_guard lock(latch);
+    if (includeNearby!=nearbyEnabled) localWatch={};
+    nearbyEnabled=includeNearby;
+    auto update=[&](Watch& w,bool enabled,uint64_t interval,const std::string& ids) {
+        if (!enabled || now-w.asked>1500 || ids!=w.ids) w={};
+        if (!enabled) return;
+        w.ids=ids;
+        w.asked=now;
+        if (!w.pending && (!w.last.ticket || now-w.last.finished>=interval)) w.pending=++generation;
+    };
+    update(localWatch,local,interactive?1000:1500,localIds);
+    update(globalWatch,global,interactive?5000:7500,globalIds);
+    watching.store(local || global);
+}
+uint64_t due(Scan scan,uint64_t now) {
+    if (!watching.load()) return 0;
+    std::lock_guard lock(latch);
+    auto& w=watcher(scan);
+    return now-w.asked<1500?w.pending:0;
+}
+void observe(Scan scan,uint64_t ticket,const char* bytes,size_t length,uint64_t now) {
+    std::string_view data(bytes?bytes:"",bytes?length:0);
+    int progress;
+    if (scan==Scan::Global && data.size()<=2 && number(data,progress,0,99)) return;
+    auto result=parse(data,true);
+    std::lock_guard lock(latch);
+    auto& w=watcher(scan);
+    if (!ticket || ticket!=w.pending) return;
+    w.last={ticket,now,result?100:-1,std::move(result)};
+    w.pending=0;
+}
+State sample(Scan scan,uint64_t now) {
+    std::lock_guard lock(latch);
+    auto& w=watcher(scan);
+    if (now-w.asked>=1500 || now-w.last.finished>(scan==Scan::Global?10000u:2500u)) return {};
+    return w.last;
+}
+} // namespace index
 
 namespace browser {
 std::string weightText(double kg, bool difference) {
@@ -596,6 +750,10 @@ std::shared_ptr<const Snapshot> decode(const char* bytes, size_t length) {
             a.condition=100;
             a.usable=a.section!="af_invul";
             if (!s.belt.catalog.emplace(a.section,a).second) return {};
+        } else if (f[0]=="U" && n==1 && !s.unlocksKnown) {
+            s.unlocksKnown=true;
+        } else if (f[0]=="U" && n==2 && s.unlocksKnown && !f[1].empty()) {
+            s.unlockedRoutes.insert(translated(f[1]));
         } else if (f[0]=="R" && n==3) {
             if (!s.belt.catalog.count(std::string(f[1])) || f[2].empty()) return {};
             s.belt.recipes[std::string(f[1])].push_back(translated(f[2]));
@@ -639,8 +797,13 @@ std::shared_ptr<const Snapshot> decode(const char* bytes, size_t length) {
 }
 
 bool want_artifacts() { return inspectBelt.load(); }
-void request(uint64_t now, bool artifacts) {
+bool want_recipes() { return inspectRecipes.load(); }
+bool item_matches(const char* query,const std::string& name,const std::string& section) {
+    return !query[0] || Search(query).matches(name,section);
+}
+void request(uint64_t now, bool artifacts, bool recipes) {
     inspectBelt.store(now && artifacts);
+    inspectRecipes.store(now && recipes);
     if (!now) {
         std::lock_guard lock(guard);
         if (phase==Phase::Queued || phase==Phase::Review || phase==Phase::Idle) {

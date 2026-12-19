@@ -4,8 +4,10 @@
 #include "wiki_panel.h"
 #include "notes_panel.h"
 #include "stash_panel.h"
+#include "rolling_picker.h"
 #include <d3d9.h>
 #include <chrono>
+#include <deque>
 
 struct ImGuiContext;
 
@@ -28,6 +30,20 @@ public:
                    wiki::Panel& reader, const wiki::Offer& offer);
     notes::Panel notebook;
     stash::Panel stashes;
+    rolling::Picker picker;
+    int choice=-1;
+    uint32_t pdaTabs=0;
+    std::string completion;
+    uint64_t completionUntil=0;
+    std::deque<std::string> pendingCompletions;
+    void notify(std::string message,uint64_t now,bool visible) {
+        if (!message.empty()) pendingCompletions.push_back(std::move(message));
+        if (visible && now>=completionUntil && !pendingCompletions.empty()) {
+            completion=std::move(pendingCompletions.front());
+            pendingCompletions.pop_front();
+            completionUntil=now+5500;
+        }
+    }
     bool draw_notes(IDirect3DDevice9& device, const Frame& frame, uint64_t now,
                     const wiki::Cursor& cursor, const Status& status, Requests& requests, bool showStashes = false, bool artifacts = false, bool items = false);
     void notes_key(unsigned scan, bool down, HKL layout, uint64_t now);

@@ -381,7 +381,14 @@ local function recipes(ini,known)
         local list,name=mod.fill_recepti_est(zone)
         for _,r in pairs(list) do
             for output in pairs(r.cel or {}) do
-                if known[output] then
+                if not known then
+                    local ids={}
+                    for input in pairs(r.komp) do ids[#ids+1]=input end
+                    table.sort(ids)
+                    local route=output.."|"..table.concat(ids,",").."|"..name
+                    assert(#route<1000 and not route:find("%c"))
+                    rows[#rows+1]=route
+                elseif known[output] then
                     local parts={}
                     for input in pairs(r.komp) do
                         local label=ini:line_exist(input,"inv_name") and
@@ -402,7 +409,7 @@ local function recipes(ini,known)
     return rows
 end
 local records
-local function snapshot(binder,command,artifacts)
+local function snapshot(binder,command,artifacts,planner)
     local db, level = rawget(_G,"db"), rawget(_G,"level")
     local actor = db and db.actor
     if not actor or not binder.object or actor:id() ~= binder.object:id() or
@@ -621,6 +628,13 @@ local function snapshot(binder,command,artifacts)
             end
         end)
         if not ok then for i=#lines,first+1,-1 do lines[i]=nil end end
+    end
+    if planner and not command then
+        local valid,rows=pcall(recipes,ini,nil)
+        if valid then
+            add("U")
+            for _,route in ipairs(rows) do add("U",route) end
+        end
     end
     local bytes=table.concat(lines,"\n").."\n"
     if command then

@@ -4,6 +4,7 @@
 #include "fov_settings.h"
 #include "crosshair_live.h"
 #include "settings_channel.h"
+#include "rolling_channel.h"
 #include "wiki_channel.h"
 #include "notes_channel.h"
 #include "third_person_settings.h"
@@ -36,6 +37,10 @@ enum Flag : uint32_t {
     FovStarting            = 1u << 7,
     FovFailed              = 1u << 8,
     ViewLive               = 1u << 9,
+    Recording              = 1u << 10,
+    ExportingReport        = 1u << 11,
+    ReportSaved            = 1u << 12,
+    ReportFailed           = 1u << 13,
 };
 
 enum Patch : uint32_t {
@@ -109,6 +114,7 @@ struct Status {
     Channel<wiki::Offer> wikiOffer;
     notes::Status notebook;
     notes::Status stashNames;
+    rolling::Status saves;
 };
 
 struct Requests {
@@ -120,6 +126,7 @@ struct Requests {
     std::atomic<uint64_t> wikiFrame{0};
     notes::Changes notebook;
     notes::Changes stashNames;
+    rolling::Requests saves;
 };
 
 static_assert(sizeof(std::atomic<uint64_t>) == 8 && std::atomic<uint64_t>::is_always_lock_free);

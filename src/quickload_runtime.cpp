@@ -1,4 +1,5 @@
 #include "quickload.h"
+#include "diagnostics.h"
 #include "quickload_merge.h"
 #include "quickload_texture.h"
 #include "quickload_shadow.h"
@@ -85,6 +86,7 @@ void restart(void* server, const char* save) {
 #if defined(OP2_QUICKLOAD_SHADOW) && !defined(OP2_QUICKLOAD_SCRIPT_TRIAL)
     Restore<unsigned> keep(shadow::keepEpoch, restarting ? ++keepSerial : 0u);
 #endif
+    diagnostics::Timer timer(diagnostics::QuickRestart, restarting);
     original<decltype(&restart)>(Restart)(server, save);
     if (restarting && reconstructed && field<uint32_t>(reinterpret_cast<void*>(device), 0xfc) == 30)
         pending = {field<uint32_t>(reinterpret_cast<void*>(device), 0xf8), 2};
@@ -129,6 +131,7 @@ void reconstruct(void* self, void* buffer, const uint32_t* size, const char* sav
     Restore<Selection*> active(selection, pass.get());
     Restore<unsigned> load(shadow::epoch, pass ? ++loadSerial : 0u);
     if (pass) shadow::count(shadow::Loads);
+    diagnostics::Timer timer(diagnostics::Reconstruct, bool(pass));
     original<decltype(&reconstruct)>(Reconstruct)(self, buffer, size, save);
     if (pass) reconstructed = true;
 }
@@ -210,6 +213,7 @@ template<Slot slot> uint64_t census(void* memory, unsigned* blocks, unsigned* by
             auto* d = reinterpret_cast<void*>(device);
             skip = done.armed && !current && !restarting && !selection &&
                    field<uint32_t>(d,0xfc) == 0 && field<uint32_t>(d,0xf8) == done.frame;
+            if (skip) diagnostics::mark(diagnostics::PrecacheDone);
 #ifdef OP2_QUICKLOAD_SHADOW
             if (skip) shadow::QuickloadShadow[shadow::ClientToFinalTicks] += shadow::ticks()-done.clientEnd;
 #endif
@@ -261,6 +265,7 @@ void events(void* level) {
     if (second && completion.clientEnd)
         shadow::QuickloadShadow[shadow::BetweenClientTicks] += start - completion.clientEnd;
 #endif
+    diagnostics::Timer timer(second ? diagnostics::ClientSecond : diagnostics::ClientFirst);
     native(level);
     if (second && precache == 29) completion = {true, frame + 28};
 #ifdef OP2_QUICKLOAD_SHADOW

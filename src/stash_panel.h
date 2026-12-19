@@ -5,9 +5,11 @@
 #include "stash_icons.h"
 #include "notes_book.h"
 #include "notes_channel.h"
+#include "notes_panel.h"
 #include <set>
 
 struct ImFont;
+namespace notes { class Panel; }
 namespace stash {
 class Panel {
 public:
@@ -18,14 +20,49 @@ public:
     void cancel_drag() { drag_ = {}; dial_ = {}; reorder_ = 0; }
     void alt(bool down);
     bool wheel(long delta);
+    void connect(notes::Panel*, const notes::Status&, notes::Changes&, const notes::Status&, notes::Changes&, bool items);
+    void context(const std::string& id,const std::string& name);
+    void menu(bool fromNotes=false);
+    std::string update_goals(uint64_t now,bool gameplay);
+    bool jump_to_items() const { return jump_; }
+    void open_item() { jump_=false; inspect_=menuId_; }
 private:
+    uint64_t checkedAt_=0, localTicket_=0, globalTicket_=0;
+    std::map<std::string,notes::Progress> goals_;
+    std::set<std::string> confirmClear_;
+    notes::Panel* notebook_=nullptr;
+    notes::Changes *noteChanges_=nullptr,*settings_=nullptr;
+    const notes::Status* noteStatus_=nullptr;
+    bool canBrowse_=false,menuPending_=false,jump_=false;
+    std::string menuId_,menuName_,inspect_,notice_;
+    double noticeUntil_=0;
+    void right_click(const std::string&,const std::string&);
     browser::Browser browser_;
+    bool openIndex_=false, indexVisible_=false;
+    std::string exactItem_, indexLevel_;
+    char indexQuery_[160]{};
+    int indexTotal_=0, indexBag_=0;
+    uint64_t filteredTicket_=0;
+    std::vector<int> indexMatches_;
+    void show_index(const std::string& section={});
+    void draw_index(float s,ImFont*,uint64_t now);
+    bool openList_=false, listVisible_=false, outstanding_=false;
+    bool openTrackedPlan_=false;
+    char listQuery_[128]{};
+    void shopping(float s,ImFont*,const notes::Status&,notes::Changes&,uint64_t now,bool inItems);
+    void track(const std::map<std::string,int>& goals,notes::Changes&);
     bool items(float w,float h,float s,ImFont* heading,const notes::Status&,notes::Changes&,uint64_t now);
     ArtifactPlan plan_;
     ArtifactSearch search_;
     int quality_ = 1;
     Resistances targets_{};
     Pool pool_ = Pool::Owned;
+    Acquisition acquisition_=Acquisition::Standard;
+    bool tools_=false;
+    int profile_=0;
+    std::set<int> locks_;
+    std::set<std::string> avoid_;
+    void reset_artifacts();
     std::set<std::string> expandedArtifacts_;
     char artSearch_[96]{};
     bool modifiers_ = false;

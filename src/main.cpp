@@ -22,6 +22,9 @@
 
 #include "mini_json.h"
 #include "notes_store.h"
+#include "save_browser.h"
+#include "save_history.h"
+#include "rolling_host.h"
 #include "launcher_resource.h"
 #include "patcher.h"
 #include "fov_controller.h"
@@ -38,6 +41,7 @@
 #include "source_movement.h"
 #include "source_movement_math.h"
 #include "overlay_session.h"
+#include "diagnostic_recorder.h"
 #include "wiki_host.h"
 #include "artifact_decay_config.h"
 #include "artifact_decay_ui.h"
@@ -97,6 +101,9 @@ static std::string g_viewWarning;
 static int g_unarmedScaleInstalled = 0;
 static crosshair::LiveSession g_crosshairLive;
 static overlay::Session g_overlay;
+static diagnostics::Recorder g_recorder;
+static history::Monitor g_history;
+static rolling::Host g_slots;
 static hotkeys::Binding g_overlayHotkey;
 static std::string g_overlayWarning;
 static wiki::Host g_wiki;
@@ -106,12 +113,20 @@ static notes::Store g_notes;
 static notes::Store g_stashNames;
 
 static void finish_notes() {
-    if ((g_overlayRunningPatches & (overlay::PdaStashes | overlay::PdaArtifacts | overlay::PdaItems)) && g_overlay.status() &&
-        !g_stashNames.tick(g_overlay.status()->stashNames,g_overlay.requests()->stashNames,GetTickCount64(),true))
-        g_app.log.push_back({"Could not save PDA settings. Check stashes.json and its backup.",true});
-    if ((g_overlayRunningPatches & overlay::PdaNotes) && g_overlay.status() &&
-        !g_notes.tick(g_overlay.status()->notebook,g_overlay.requests()->notebook,GetTickCount64(),true))
-        g_app.log.push_back({"Could not save PDA edits. Check notes.json and its backup.",true});
+    auto* status = g_overlay.status();
+    if (!status) return;
+    const auto* requests = g_overlay.requests();
+    const auto now = GetTickCount64();
+    const auto deadline = now+2500;
+    const bool settings = g_overlayRunningPatches & (overlay::PdaNotes | overlay::PdaStashes | overlay::PdaArtifacts | overlay::PdaItems);
+    // Queue both final snapshots before waiting so a slow drive gets the
+    // entire shutdown budget for each file.
+    if (settings) g_stashNames.tick(status->stashNames,requests->stashNames,now,true,now);
+    if ((g_overlayRunningPatches & overlay::PdaNotes) &&
+        !g_notes.tick(status->notebook,requests->notebook,now,true,deadline))
+        g_app.log.push_back({"PDA edits not confirmed saved. Check notes.json and its backup.",true});
+    if (settings && !g_stashNames.tick(status->stashNames,requests->stashNames,now,true,deadline))
+        g_app.log.push_back({"PDA settings not confirmed saved. Check stashes.json and its backup.",true});
 }
 static std::optional<float> g_fovBeforeDrag;
 static std::optional<int32_t> g_reticlePreviewScale;
@@ -127,7 +142,7 @@ static int g_crosshairSampleSpread = 0;
 static bool g_crosshairCenterGuide = false;
 static std::string g_autowalkWarning;
 static hotkeys::Capture g_keyCapture;
-enum class CaptureTarget { None, FovAction, AutowalkToggle, OverlayToggle };
+enum class CaptureTarget { None, FovAction, AutowalkToggle, OverlayToggle, ExportReport };
 static CaptureTarget g_captureTarget = CaptureTarget::None;
 static int g_captureAction = -1;
 static bool g_openCapture = false;
@@ -379,6 +394,22 @@ static void load_config() {
     load_autowalk_config(root.find("autowalk"));
     crosshair::load_settings_from_document(&root, g_crosshairOpts, g_crosshairWarning);
     load_overlay_binding(root);
+    g_recorder.enabled = false;
+    g_recorder.shortcut() = {};
+    g_history.options.load(root);
+    if (const auto* settings = root.find("diagnostics"); settings && settings->type == JsonValue::Object) {
+        const auto* on = settings->find("enabled");
+        g_recorder.enabled = on && on->type == JsonValue::Bool && on->boolean;
+        if (const auto* binding = settings->find("exportBinding"); valid_binding_value(binding)) {
+            auto& key = g_recorder.shortcut();
+            for (const auto& v : binding->array) key.keys.push_back(int(v.number));
+            hotkeys::normalize(key);
+            if (overlay_key_conflicts(key) || autowalk::conflicts(key, g_overlayHotkey)) {
+                key = {};
+                g_overlayWarning += " Conflicting diagnostic shortcut cleared.";
+            }
+        }
+    }
     g_viewSettings = thirdperson::load_settings(root.find("view"));
     g_artifactDecayOptions = artifactdecay::load_options(root.find("artifactDecay"));
     if (const auto* movement = root.find("movement")) {
@@ -412,7 +443,15 @@ static bool save_config() {
     out += "  \"movement\": {\"airAcceleration\": ";
     out.append(acceleration, formatted.ptr);
     out += "},\n";
-    out += "  \"overlayBinding\": [";
+    out += "  \"saveHistory\": "+g_history.options.json()+",\n";
+    out += "  \"diagnostics\": {\"enabled\": ";
+    out += g_recorder.enabled ? "true" : "false";
+    out += ", \"exportBinding\": [";
+    for (size_t i = 0; i < g_recorder.shortcut().keys.size(); ++i) {
+        if (i) out += ", ";
+        out += std::to_string(g_recorder.shortcut().keys[i]);
+    }
+    out += "]},\n  \"overlayBinding\": [";
     for (size_t i = 0; i < g_overlayHotkey.keys.size(); ++i) {
         if (i) out += ", ";
         out += std::to_string(g_overlayHotkey.keys[i]);
@@ -741,8 +780,9 @@ static void render_capture_popup() {
     const bool capturingFov = g_captureTarget == CaptureTarget::FovAction &&
         g_captureAction >= 0 && g_captureAction < hotkeys::kActionCount;
     const bool capturingOverlay = g_captureTarget == CaptureTarget::OverlayToggle;
+    const bool capturingReport = g_captureTarget == CaptureTarget::ExportReport;
     ImGui::Text("Binding: %s", capturingFov ? fov_action_name(g_captureAction) :
-                capturingOverlay ? "In-game overlay" : "Autowalk toggle");
+                capturingOverlay ? "In-game overlay" : capturingReport ? "Export diagnostic report" : "Autowalk toggle");
     ImGui::TextUnformatted("Press one key, or hold a combination, then release all keys.");
     ImGui::TextUnformatted("Up to 8 keyboard keys; click Cancel to keep the old binding.");
     const auto& candidate = g_keyCapture.candidate();
@@ -760,9 +800,11 @@ static void render_capture_popup() {
                 : autowalk::conflicts(captured, g_fovOpts.bindings[(size_t)i]);
             if (matches && !g_fovOpts.bindings[(size_t)i].keys.empty()) { conflict = i; break; }
         }
-        if ((capturingFov || capturingOverlay) && conflict < 0 &&
+        if ((capturingFov || capturingOverlay || capturingReport) && conflict < 0 &&
             autowalk::conflicts(captured, g_autowalkOpts.toggle)) conflictsWithAutowalk = true;
-        if (!capturingOverlay && autowalk::conflicts(captured, g_overlayHotkey)) {
+        if (!capturingReport && autowalk::conflicts(captured, g_recorder.shortcut())) {
+            g_captureMessage = "Conflicts with the diagnostic report hotkey; choose another.";
+        } else if (!capturingOverlay && autowalk::conflicts(captured, g_overlayHotkey)) {
             g_captureMessage = "Conflicts with the in-game overlay hotkey; choose another.";
         } else if (conflict >= 0) {
             g_captureMessage = capturingFov
@@ -772,13 +814,14 @@ static void render_capture_popup() {
             g_captureMessage = "Conflicts with the Autowalk toggle; choose another.";
         } else {
             bool saved = true;
-            if (capturingOverlay) {
-                const auto prior = g_overlayHotkey;
-                g_overlayHotkey = captured;
+            if (capturingOverlay || capturingReport) {
+                auto& binding = capturingReport ? g_recorder.shortcut() : g_overlayHotkey;
+                const auto prior = binding;
+                binding = captured;
                 saved = save_config();
                 if (saved) g_overlayWarning.clear();
                 else {
-                    g_overlayHotkey = prior;
+                    binding = prior;
                     g_captureMessage = "Could not save config.json. The previous binding is unchanged.";
                 }
             } else if (capturingFov) {
@@ -787,7 +830,7 @@ static void render_capture_popup() {
                 g_autowalkOpts.toggle = captured;
                 g_autowalkWarning.clear();
             }
-            if (!capturingOverlay) save_config();
+            if (!capturingOverlay && !capturingReport) save_config();
             if (saved) {
                 g_captureTarget = CaptureTarget::None;
                 g_captureAction = -1;
@@ -1073,6 +1116,24 @@ static void render_pda_tab() {
     text_disabled_wrapped("Browse item descriptions, compare stats and bookmark favorites. Read-only; may contain spoilers.");
 }
 
+static void render_history() {
+    ImGui::SeparatorText("Quicksaves");
+    auto& settings=g_history.options;
+    auto prior=settings;
+    ImGui::BeginDisabled(g_autowalk.attached() || g_history.busy());
+    bool changed=ImGui::Checkbox("Multiple quicksave slots on next launch",&settings.enabled);
+    if (settings.enabled) {
+        text_disabled_wrapped("Hold Shift and press your quickload key to choose from five quicksaves. Normal quickload still loads the newest. Rapid overwrites can be missed.");
+    }
+    ImGui::EndDisabled();
+    if (changed && !save_config()) {
+        settings=prior;
+        set_status("Could not save history settings.",true);
+    }
+    auto message=g_history.status();
+    if (!message.empty()) ImGui::TextWrapped("%s",message.c_str());
+}
+
 static void render_others_tab() {
     ImGui::Spacing();
     ImGui::SeparatorText("In-game overlay");
@@ -1106,6 +1167,54 @@ static void render_others_tab() {
     ImGui::EndDisabled();
     ImGui::PopID();
     if (!g_overlayWarning.empty()) text_colored_wrapped(TEXT_WARNING, g_overlayWarning.c_str());
+
+    ImGui::Spacing();
+    render_history();
+    ImGui::SeparatorText("Diagnostics");
+    ImGui::BeginDisabled(g_autowalk.attached());
+    if (ImGui::Checkbox("Record performance on next launch", &g_recorder.enabled) && !save_config()) {
+        g_recorder.enabled = !g_recorder.enabled;
+        set_status("Could not save diagnostic settings.", true);
+    }
+    ImGui::PushID("report_binding");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Save report");
+    ImGui::SameLine(120);
+    if (ImGui::Button((hotkeys::describe(g_recorder.shortcut()) + "##binding").c_str(), {170, 0})) {
+        g_captureTarget = CaptureTarget::ExportReport;
+        g_captureAction = -1;
+        g_keyCapture.reset();
+        g_captureMessage.clear();
+        g_openCapture = true;
+        ImGui::GetIO().ClearInputKeys();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clear")) {
+        const auto prior = g_recorder.shortcut();
+        g_recorder.shortcut() = {};
+        if (!save_config()) {
+            g_recorder.shortcut() = prior;
+            set_status("Could not save diagnostic shortcut.", true);
+        }
+    }
+    ImGui::PopID();
+    ImGui::EndDisabled();
+    text_disabled_wrapped("Keeps up to 60 seconds of timings, memory and feature states in RAM. "
+        "Export here or use the shortcut in game (also reaches the game). No images, key history or save contents.");
+    if (g_recorder.available() || g_recorder.enabled || g_recorder.writing()) {
+        text_disabled_wrapped("CSV folder: %LOCALAPPDATA%\\OP2Patcher\\Diagnostics");
+        if (g_recorder.available()) {
+            ImGui::BeginDisabled(g_recorder.writing());
+            if (ImGui::Button(g_autowalk.attached() ? "Export current report" : "Export last game report"))
+                g_recorder.save();
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (g_autowalk.attached()) ImGui::TextUnformatted("Recording");
+            else if (ImGui::Button("Discard")) g_recorder.clear();
+        }
+        if (g_recorder.writing()) ImGui::TextUnformatted("Exporting...");
+        else if (!g_recorder.message().empty()) ImGui::TextWrapped("%s", g_recorder.message().c_str());
+    }
 
     ImGui::Spacing();
     ImGui::SeparatorText("Interface");
@@ -1392,6 +1501,14 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
         set_status("Close the running game before launching again.", true);
         return;
     }
+    if (g_history.busy()) {
+        set_status("Save history is finishing the last session. Try again shortly.",true);
+        return;
+    }
+    if (g_notes.busy() || g_stashNames.busy()) {
+        set_status("Still saving PDA data from the last game. Try again shortly.", true);
+        return;
+    }
 
     g_app.log.clear();
     g_app.fovWarning.clear();
@@ -1428,6 +1545,8 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
     bool quickloadInstalled = false;
     std::string fovWarning;
     overlay::LaunchOptions overlayOptions{&g_overlay};
+    overlayOptions.record = g_recorder.enabled;
+    overlayOptions.rolling = g_history.options.enabled;
     std::copy(g_overlayHotkey.keys.begin(), g_overlayHotkey.keys.end(), overlayOptions.hotkey.begin());
     auto active = selected;
     bool wantWiki = std::find(active.begin(), active.end(), "pda_wiki") != active.end();
@@ -1444,7 +1563,7 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
         g_app.definitions, g_app.log, fatal,
         &childProcess, &childPid, wantFov, &fovInstalled, &fovWarning,
         unarmedScale, armedProfile, options,
-        g_overlayHotkey.keys.empty() && !wantWiki && !wantNotes && !wantStashes && !wantArtifacts && !wantItems ? nullptr : &overlayOptions, &g_viewSettings, &g_viewLive,
+        g_overlayHotkey.keys.empty() && !overlayOptions.record && !overlayOptions.rolling && !wantWiki && !wantNotes && !wantStashes && !wantArtifacts && !wantItems ? nullptr : &overlayOptions, &g_viewSettings, &g_viewLive,
         g_sourceAirAcceleration, &quickloadStatus, startupSave, &quickloadInstalled);
     g_unarmedScaleInstalled = ok ? unarmedScale : 0;
     g_unarmedTextureInstalled = ok && request.texture;
@@ -1458,16 +1577,19 @@ static void handle_launch_request(const std::vector<std::string>& selected, cons
         }
     }
     if (ok && childProcess) {
+        g_recorder.start(g_overlay.take_recorder(), childProcess);
         g_fov.detach();
         g_autowalk.detach();
         g_autowalk.attach(childProcess, childPid);
+        g_history.start(g_app.workingDir);
+        g_slots.reset();
         g_overlayPid = g_overlay.status() ? childPid : 0;
         g_overlayRunningPatches = 0;
         for (const auto& id : active) g_overlayRunningPatches |= overlay_patch(id);
         if (!quickloadInstalled) g_overlayRunningPatches &= ~overlay::Quickload;
         if (wantNotes && g_overlay.status())
             g_notes.start(exported_texture_path().parent_path(), g_overlay.status()->notebook);
-        if ((wantStashes || wantArtifacts || wantItems) && g_overlay.status())
+        if ((wantNotes || wantStashes || wantArtifacts || wantItems) && g_overlay.status())
             g_stashNames.start(exported_texture_path().parent_path(), g_overlay.status()->stashNames, true);
         if (!(g_overlayRunningPatches & overlay::SourceBunnyHopping))
             g_overlayRunningPatches &= ~overlay::SourceHoldToHop;
@@ -1687,7 +1809,8 @@ static void render_footer() {
     ImGui::Separator();
     const auto& style = ImGui::GetStyle();
     const float detailsWidth = ImGui::CalcTextSize("Launch details").x + 2.0f * style.FramePadding.x;
-    const ImVec2 statusSize(ImGui::GetContentRegionAvail().x - detailsWidth - style.ItemSpacing.x,
+    const float savesWidth=ImGui::CalcTextSize("Saves").x+2*style.FramePadding.x;
+    const ImVec2 statusSize(ImGui::GetContentRegionAvail().x - detailsWidth - savesWidth - 2*style.ItemSpacing.x,
                             2.0f * ImGui::GetTextLineHeightWithSpacing());
     ImGui::BeginChild("status", statusSize, ImGuiChildFlags_None,
         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -1698,8 +1821,16 @@ static void render_footer() {
     ImGui::SetItemTooltip("%s", status);
     ImGui::EndChild();
     ImGui::SameLine();
+    if (ImGui::Button("Saves")) ImGui::OpenPopup("Saved games");
+    ImGui::SetItemTooltip("Browse, compare or launch a saved game.");
+    ImGui::SameLine();
     if (ImGui::Button("Launch details", ImVec2(detailsWidth, 0.0f))) ImGui::OpenPopup("Launch details");
     render_launch_details();
+    saves::browser(g_device,g_app.workingDir,g_autowalk.attached(),[](const game_paths::SaveFile& file) {
+        handle_launch_request(selected_patch_ids(),&file);
+        g_app.launchStatus=g_app.status;
+        g_app.launchFailed=g_app.statusIsError;
+    });
 }
 
 struct LaunchPreview {
@@ -2004,6 +2135,12 @@ static overlay::Result apply_overlay_edit(const overlay::Edit& edit) {
 
 static overlay::View overlay_view() {
     overlay::View view;
+    if (g_recorder.available()) {
+        view.flags |= overlay::Recording;
+        if (g_recorder.writing()) view.flags |= overlay::ExportingReport;
+        else if (!g_recorder.message().empty())
+            view.flags |= g_recorder.saved() ? overlay::ReportSaved : overlay::ReportFailed;
+    }
     if (!g_autowalk.walking()) view.flags |= overlay::InputReady;
     if (g_fov.ready() && g_fov.has_value()) {
         view.flags |= overlay::FovReady;
@@ -2046,9 +2183,10 @@ static void service_overlay(bool interactive) {
     if (!status) return;
     const auto* requests = g_overlay.requests();
     const bool accepting = interactive && !g_autowalk.walking();
+    if (g_history.options.enabled) g_slots.tick(g_app.workingDir,status->saves,requests->saves);
     if (g_overlayRunningPatches & overlay::PdaNotes)
         g_notes.tick(status->notebook,requests->notebook,GetTickCount64());
-    if (g_overlayRunningPatches & (overlay::PdaStashes | overlay::PdaArtifacts | overlay::PdaItems))
+    if (g_overlayRunningPatches & (overlay::PdaNotes | overlay::PdaStashes | overlay::PdaArtifacts | overlay::PdaItems))
         g_stashNames.tick(status->stashNames,requests->stashNames,GetTickCount64());
     if (g_overlayRunningPatches & overlay::PdaWiki) {
         const auto offer = g_wiki.tick(interactive && overlay::fresh(GetTickCount64(),
@@ -2101,6 +2239,11 @@ static void service_overlay(bool interactive) {
     }
     if (!panelOpen) cancel_overlay_preview();
     const auto view = overlay_view();
+    if (g_recorder.available() || g_recorder.writing()) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        g_recorder.tick(true, pid && pid == g_overlayPid, view.runningPatches, view.flags, view.currentFov);
+    }
     overlay::View previous;
     if (!status->view.read(previous, sequence) || std::memcmp(&previous, &view, sizeof(view)) != 0)
         status->view.publish(view);
@@ -2112,6 +2255,8 @@ static void tick_game_session() {
     const bool interactive = service_overlay_input();
     g_autowalk.tick(g_autowalkOpts, interactive);
     if (!g_autowalk.attached()) {
+        g_recorder.tick(false, false, 0, 0, 0);
+        g_history.stop();
         finish_notes();
         g_overlay.reset();
         g_wiki.reset();
@@ -2206,6 +2351,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR commandLine, int nCmdSh
     ImFontConfig defaultCfg{};
     defaultCfg.SizePixels = 13.0f;
     io.Fonts->AddFontDefault(&defaultCfg);
+    // Keep the existing UI metrics; saved names can include Cyrillic glyphs.
+    char fallbackPath[MAX_PATH]{};
+    const auto windowsLength=GetWindowsDirectoryA(fallbackPath,MAX_PATH);
+    if (windowsLength && windowsLength<MAX_PATH-24) {
+        strcat_s(fallbackPath,"\\Fonts\\segoeui.ttf");
+        if (GetFileAttributesA(fallbackPath)!=INVALID_FILE_ATTRIBUTES) {
+            ImFontConfig fallback{};
+            fallback.MergeMode=true;
+            io.Fonts->AddFontFromFileTTF(fallbackPath,13.f,&fallback);
+        }
+    }
     style::apply();
     ImGui_ImplWin32_Init(g_hwnd);
     ImGui_ImplDX9_Init(g_device);
@@ -2281,6 +2437,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR commandLine, int nCmdSh
     // graphics state. detach() is idempotent with WM_DESTROY.
     g_autowalk.detach();
     g_fov.detach();
+    saves::release_preview();
     ImGui_ImplDX9_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();

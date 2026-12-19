@@ -5,12 +5,13 @@
 #include <mutex>
 #include <numeric>
 #include <thread>
+#include "diagnostics.h"
 
 namespace stash {
-namespace {
 // The payload is pinned for the process. A cancelled solve may still be
 // unwinding in HiGHS; never wait for it in the renderer or start a second one.
-std::atomic<bool> occupied{false};
+std::atomic<bool> solverOccupied{false};
+namespace {
 using Choice = ArtifactPlan::Choice;
 using I = int64_t;
 void checked(HighsStatus status) {
@@ -29,8 +30,10 @@ struct ArtifactSearch::Job {
     const double initial;
     const int seconds;
 
-    Job(const ArtifactPlan& p,int limit) : published(p.best), initial(double(p.best.deficit)), seconds(limit) {
+    Job(const ArtifactPlan& p,int limit) : published(p.best), initial(double(p.objective(p.best))), seconds(limit) {
         plan.available=p.available;
+        plan.locked=p.locked;
+        plan.acquisition=p.acquisition;
         plan.capacity=p.capacity;
         plan.limit=p.limit;
         plan.goals=p.goals;
@@ -45,7 +48,7 @@ struct ArtifactSearch::Job {
         phase=s;
         // Gap closed from the warm start, not time remaining. Reserve the
         // final increment until the solver confirms its terminal status.
-        const double gap=double(plan.best.deficit)-bound;
+        const double gap=double(plan.objective(plan.best))-bound;
         if (s==State::Optimal) fraction=1;
         else if (gap>=0 && initial>0)
             fraction=std::max(fraction,float(std::min(.99,1-gap/initial)));
@@ -59,9 +62,10 @@ struct ArtifactSearch::Job {
             if (!std::isfinite(x[i]) || x[i]<-.001 || x[i]>64.001) return;
             int n=int(std::round(x[i]));
             if (std::abs(n-x[i])>.0001 || n>a.count || (n && !a.usable) ||
-                c.slots+n*a.slots>plan.capacity) return;
+                (plan.locked.count(i) && n!=1) || c.slots+n*a.slots>plan.capacity) return;
             while (n--) plan.add(c,i);
         }
+        if (plan.acquisition==Acquisition::One && c.hypothetical>1) return;
         plan.consider(c); // Recheck caps and score in the original integer units.
     }
 
@@ -78,7 +82,7 @@ struct ArtifactSearch::Job {
             if (kind!=kCallbackMipImprovingSolution && in && stop.load()) in->user_interrupt=true;
             if (!out || stop || (kind!=kCallbackMipInterrupt && kind!=kCallbackMipImprovingSolution)) return;
             if (kind==kCallbackMipImprovingSolution) accept(out->mip_solution);
-            if (std::isfinite(out->mip_dual_bound) && out->mip_dual_bound<=double(plan.best.deficit))
+            if (std::isfinite(out->mip_dual_bound) && out->mip_dual_bound<=double(plan.objective(plan.best)))
                 bound=std::max(bound,out->mip_dual_bound);
             publish(State::Solving);
         },nullptr));
@@ -103,6 +107,10 @@ struct ArtifactSearch::Job {
         };
         const auto& items=plan.available;
         const int n=int(items.size());
+        // All shortfalls are integer units. One unit outweighs every possible
+        // addition, including on belts with multi-slot artifacts.
+        const int weight=plan.multiplier();
+        const double maxGap=double(plan.best.deficit);
         // A partial start makes HiGHS solve a restricted completion model.
         // Its callbacks can report a zero gap for the fixed belt, not for
         // the actual search. Supply every auxiliary column explicitly.
@@ -112,16 +120,21 @@ struct ArtifactSearch::Job {
         for (int i=0;i<plan.best.used;++i) ++start[plan.best.picks[i]];
         for (int i=0;i<n;++i) {
             const auto& a=items[i];
-            column(0,a.usable ? std::min(a.count,plan.capacity/a.slots) : 0);
+            column(weight>1 && a.bag==-2 ? 1 : 0,a.usable ? std::min(a.count,plan.capacity/a.slots) : 0);
+            if (plan.locked.count(i)) checked(h.changeColBounds(i,1,1));
             term(i,a.slots);
         }
         atMost(plan.capacity);
+        if (plan.acquisition==Acquisition::One) {
+            for (int i=0;i<n;++i) if (items[i].bag==-2) term(i,1);
+            atMost(1);
+        }
         for (int k=0;k<11;++k) {
             for (int i=0;i<n;++i) term(i,items[i].values[k]);
             atMost(plan.limit*10000+4999);
             if (!plan.active[k]) continue;
             for (int i=0;i<n;++i) term(i,-items[i].values[k]);
-            term(column(1,initial),-1);
+            term(column(weight,maxGap),-1);
             start.push_back(std::max(0,plan.goals[k]-plan.best.effects[k]));
             atMost(-I(plan.goals[k]));
         }
@@ -147,7 +160,7 @@ struct ArtifactSearch::Job {
             atMost(rhs);
             term(flag,1);
             for (int i=0;i<n;++i) term(i,sign*scale*items[i].mods[k]);
-            term(column(1,initial),-denominator);
+            term(column(weight,maxGap),-denominator);
             atMost(rhs*scale);
         }
         seed.value_valid=true;
@@ -156,28 +169,29 @@ struct ArtifactSearch::Job {
         checked(h.run());
         if (stop) return State::Stopped;
         if (h.getSolution().value_valid) accept(h.getSolution().col_value);
-        if (!plan.best.deficit) return State::Optimal;
+        if (!plan.objective(plan.best)) return State::Optimal;
         if (h.getModelStatus()==HighsModelStatus::kTimeLimit) return State::Limited;
         if (h.getModelStatus()!=HighsModelStatus::kOptimal ||
-            std::abs(h.getObjectiveValue()-double(plan.best.deficit))>.01) return State::Failed;
+            std::abs(h.getObjectiveValue()-double(plan.objective(plan.best)))>.01) return State::Failed;
         return State::Optimal;
     }
 
     void run() noexcept {
+        diagnostics::Timer timer(diagnostics::ArtifactSolver);
         try {
             State result=solve();
             // Preserve the planner's tie-breaks (penalties, hypothetical
             // items, withdrawals and slots) without weakening the objective.
             if (!stop && result==State::Optimal) {
                 publish(State::Polishing);
-                const auto deficit=plan.best.deficit;
+                const auto objective=plan.objective(plan.best);
                 plan.start_pass();
                 while (!stop && plan.running()) plan.advance(256);
-                if (plan.best.deficit<deficit && plan.best.deficit) result=State::Failed;
+                if (plan.objective(plan.best)<objective && plan.objective(plan.best)) result=State::Failed;
             }
             publish(result);
         } catch (...) { publish(State::Failed); }
-        occupied=false;
+        solverOccupied=false;
     }
 };
 
@@ -191,11 +205,11 @@ void ArtifactSearch::cancel() {
 void ArtifactSearch::update(ArtifactPlan& plan,uint64_t now) {
     if (!plan.started || plan.running()) return;
     if (state==State::Idle) {
-        if (!plan.best.deficit) { state=State::Optimal; return; }
+        if (!plan.objective(plan.best)) { state=State::Optimal; return; }
         if (plan.available.empty()) { state=State::Optimal; return; }
         state=State::Queued;
     }
-    if (state==State::Queued && !occupied.exchange(true)) {
+    if (state==State::Queued && !solverOccupied.exchange(true)) {
         try {
             job_=std::make_shared<Job>(plan,seconds);
             std::thread([job=job_]{ job->run(); }).detach();
@@ -203,7 +217,7 @@ void ArtifactSearch::update(ArtifactPlan& plan,uint64_t now) {
             state=State::Solving;
         } catch (...) {
             job_.reset();
-            occupied=false;
+            solverOccupied=false;
             state=State::Failed;
         }
     }

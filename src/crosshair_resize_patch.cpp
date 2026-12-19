@@ -418,6 +418,49 @@ bool install(HANDLE child, HANDLE file, HANDLE engineFile, Request& r, std::stri
 } // namespace loading
 
 namespace overlay {
+bool verify_slot_readers(HANDLE child,HANDLE file,uint64_t core) {
+    constexpr struct { uint32_t address,size; } ranges[]={
+        {0x29dd0,0x63}, {0x3b000,0x40}, {0x2b9b0,0x2a}, {0x2fe60,0x20},
+        {0xbe20,0xa}, {0x318c0,0x30}
+    };
+    for (auto range:ranges)
+        if (!verify_renderer(child,file,core,range.address,range.address-0xc00,range.size)) return false;
+    return true;
+}
+
+bool install_slots(HANDLE child,HANDLE file,HANDLE engineFile,InitRequest& request,std::string& error) {
+    const auto game=request.rollingGame;
+    // Validate after Quickload's stock range checks. Its reconstruction
+    // relay at +6629be is downstream of the storage reader.
+    // CALifeUpdateManager::load_game checks the selected name before
+    // rewriting the server options used by cross-level restarts.
+    if (!verify_renderer(child,file,game,0x65e410,0x65d810,0x319) ||
+        !verify_renderer(child,file,game,0x65bb60,0x65af60,0x7d) ||
+        !verify_renderer(child,file,game,0x661160,0x660560,0x81) ||
+        !verify_renderer(child,file,game,0x6624f0,0x6618f0,0x17c) ||
+        !verify_renderer(child,file,game,0x663970,0x662d70,0xe0) ||
+        !verify_renderer(child,file,game,0x663ec0,0x6632c0,0x1ff) ||
+        !verify_renderer(child,file,game,0x382d90,0x382190,0x295) ||
+        !verify_renderer(child,engineFile,request.engine,0xe2ca0,0xe20a0,0x42)) {
+        error="Quicksave slots: save readers or load command differ from the verified images.";
+        return false;
+    }
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    constexpr uint32_t sites[]={0x663f7b,0x663eeb,0x6639bf,0x65e4d8,0x663f09,0x663a31,0x66265a,0x6625ab,0x65bb93};
+    static_assert(std::size(sites)==std::tuple_size_v<decltype(request.rollingSlots)>);
+    for (size_t i=0;i<std::size(sites);++i) {
+        const uint32_t target=(i<4 || i==8)?0xb88df0:i<7?0xb88ff8:0xb89030;
+        const uint32_t displacement=target-sites[i]-6;
+        std::array<uint8_t,6> stock{0xff,0x15};
+        memcpy(stock.data()+2,&displacement,4);
+        auto code=imported_relay(system.dwPageSize,game+target);
+        if (!install_code(child,game,sites[i],stock,code.data(),code.size(),
+                          system.dwPageSize,request.rollingSlots[i],error)) return false;
+    }
+    return true;
+}
+
 bool install_wiki(HANDLE child, HANDLE file, uint64_t game, HANDLE engineFile,
                   uint64_t engine, uint64_t& slot, uint64_t& cursorSlot, std::string& error) {
     slot = cursorSlot = 0;

@@ -1,5 +1,6 @@
 #include "third_person_aim.h"
 #include "third_person_camera.h"
+#include "diagnostics.h"
 #include "third_person_live.h"
 #include "third_person_protocol.h"
 
@@ -237,6 +238,16 @@ float actor_fov(uintptr_t actor) {
             state.id = id;
         }
         const int mode = read<int>(actor, cameraMode);
+        if (auto* ring = diagnostics::active.load()) {
+            static thread_local int previous = -1;
+            static thread_local uint64_t sampled = 0;
+            const auto at = diagnostics::now();
+            if (mode != previous || at - sampled >= 1'000'000) {
+                ring->add(at, diagnostics::Camera, unsigned(mode));
+                previous = mode;
+                sampled = at;
+            }
+        }
         if (mode == Chase || state.aim.owner || state.aim.waitForAimRelease) {
             const auto active = active_item(base, actor);
             const bool canSwitch = interactive(base, level);

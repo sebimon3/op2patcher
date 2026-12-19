@@ -1,5 +1,6 @@
 #pragma once
 #include "stash.h"
+#include "recipe_planner.h"
 #include <set>
 
 namespace stash::browser {
@@ -82,6 +83,7 @@ struct ChartView {
 };
 struct Browser {
     ChartView chart;
+    RecipePlanner planner;
     int chainRoot=-1;
     std::map<int,int> routes;
     std::set<int> folded;
@@ -94,6 +96,8 @@ struct Browser {
     void visit(const Location& next);
     void navigate(bool previous);
     void close() {
+        planner.cancel();
+        planner={};
         chainRoot=-1;
         chart={};
         routes.clear();
