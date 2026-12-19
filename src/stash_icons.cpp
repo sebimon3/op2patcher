@@ -7,7 +7,8 @@
 
 namespace stash {
 namespace {
-constexpr DWORD width = 2048, height = 1024, length = 128+width*height*16;
+constexpr DWORD atlasWidth = 8192, atlasHeight = 4096, length = 128+atlasWidth*atlasHeight;
+constexpr DWORD width = atlasWidth/4, height = atlasHeight/4;
 constexpr BYTE equipment[] = {
         0x17,0x5e,0x35,0x8b,0xa7,0x33,0xc1,0x3b,0x75,0xf8,0x06,0x07,0x2b,0x5d,0x5e,0x03,
         0x37,0xf4,0x3a,0xba,0x18,0x4f,0x30,0xb5,0x60,0xcb,0xf3,0xb6,0x01,0xdf,0x69,0x3c
@@ -72,15 +73,16 @@ void backing(wchar_t* file, wchar_t* suffix, size_t capacity,
     }
 }
 
-IDirect3DTexture9* upload_blocks(IDirect3DDevice9& device, const BYTE* blocks, unsigned size) {
+IDirect3DTexture9* upload_blocks(IDirect3DDevice9& device, const BYTE* blocks, unsigned w, unsigned h) {
     IDirect3DTexture9* image{};
-    if (!blocks || FAILED(device.CreateTexture(size,size,1,D3DUSAGE_DYNAMIC,D3DFMT_DXT5,
+    if (!blocks || FAILED(device.CreateTexture(w,h,1,D3DUSAGE_DYNAMIC,D3DFMT_DXT5,
                                                D3DPOOL_DEFAULT,&image,nullptr))) return nullptr;
     D3DLOCKED_RECT bits{};
     if (SUCCEEDED(image->LockRect(0,&bits,nullptr,D3DLOCK_DISCARD))) {
-        const bool ok = bits.pBits && bits.Pitch>=int(size*4);
-        if (ok) for (unsigned y=0;y<size/4;++y)
-            std::memcpy(static_cast<BYTE*>(bits.pBits)+size_t(y)*bits.Pitch,blocks+y*size*4,size*4);
+        const unsigned rowBytes = (w/4)*16;
+        const bool ok = bits.pBits && bits.Pitch>=int(rowBytes);
+        if (ok) for (unsigned y=0;y<h/4;++y)
+            std::memcpy(static_cast<BYTE*>(bits.pBits)+size_t(y)*bits.Pitch,blocks+y*rowBytes,rowBytes);
         if (SUCCEEDED(image->UnlockRect(0)) && ok) return image;
     }
     image->Release();
@@ -138,29 +140,36 @@ void Icons::prepare(const wchar_t* executable, bool equipmentEnabled) noexcept {
               ReadFile(handle,bytes.get(),length,&got,nullptr) && got==length;
     CloseHandle(handle);
     if (!ok || !verified(bytes.get(),length,equipment)) return;
-    pixels_.reset(new(std::nothrow) DWORD[width*height]);
-    if (pixels_) for (unsigned i=0;i<width*height;++i)
-        pixels_[i] = thumbnail(bytes.get()+128+i*16);
+    equipmentDDS_ = std::move(bytes);
 }
 
 void Icons::upload(IDirect3DDevice9& device, bool showStashes) {
     if (!backingTried_) {
         backingTried_ = true;
-        glass_ = upload_blocks(device,glassBlocks_.get(),1024);
-        frame_ = upload_blocks(device,frameBlocks_.get(),128);
+        glass_ = upload_blocks(device,glassBlocks_.get(),1024,1024);
+        frame_ = upload_blocks(device,frameBlocks_.get(),128,128);
     }
     if (!showStashes || tried_) return;
     tried_ = true;
-    stats_ = upload_blocks(device,statBlocks_.get(),128);
-    if (!pixels_) return;
+    stats_ = upload_blocks(device,statBlocks_.get(),128,128);
+    if (!equipmentDDS_) return;
+    // Keep the original compressed texels across resets. All item views use
+    // normalized UVs and the PDA's linear sampler scales each crop at draw time.
+    const BYTE* blocks = equipmentDDS_.get()+128;
+    texture_ = upload_blocks(device,blocks,atlasWidth,atlasHeight);
+    if (texture_) return;
+
+    // Older devices may not support an 8192-wide dynamic DXT5 texture.
     IDirect3DTexture9* texture{};
     if (FAILED(device.CreateTexture(width,height,1,D3DUSAGE_DYNAMIC,D3DFMT_A8R8G8B8,
                                     D3DPOOL_DEFAULT,&texture,nullptr))) return;
     D3DLOCKED_RECT bits{};
     if (SUCCEEDED(texture->LockRect(0,&bits,nullptr,D3DLOCK_DISCARD))) {
         const bool ok = bits.pBits && bits.Pitch>=int(width*sizeof(DWORD));
-        if (ok) for (unsigned y=0;y<height;++y)
-            std::memcpy(static_cast<BYTE*>(bits.pBits)+size_t(y)*bits.Pitch,pixels_.get()+y*width,width*sizeof(DWORD));
+        if (ok) for (unsigned y=0;y<height;++y) {
+            auto* row = reinterpret_cast<DWORD*>(static_cast<BYTE*>(bits.pBits)+size_t(y)*bits.Pitch);
+            for (unsigned x=0;x<width;++x) row[x] = thumbnail(blocks+(y*width+x)*16);
+        }
         if (SUCCEEDED(texture->UnlockRect(0)) && ok) {
             texture_ = texture;
             return;

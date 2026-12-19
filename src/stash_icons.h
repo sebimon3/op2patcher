@@ -3,7 +3,7 @@
 #include <memory>
 
 namespace stash {
-// Local PDA backing shared by Notes and Stashes, plus optional thumbnails.
+// Local PDA backing and shared full-resolution item atlas.
 class Icons {
 public:
     void prepare(const wchar_t* executable, bool equipmentEnabled) noexcept;
@@ -19,7 +19,7 @@ private:
     std::unique_ptr<BYTE[]> glassBlocks_, frameBlocks_, statBlocks_;
     IDirect3DTexture9* stats_ = nullptr;
     IDirect3DTexture9 *glass_ = nullptr, *frame_ = nullptr;
-    std::unique_ptr<DWORD[]> pixels_;
+    std::unique_ptr<BYTE[]> equipmentDDS_;
     IDirect3DTexture9* texture_ = nullptr;
     bool tried_ = false, backingTried_ = false;
 };
